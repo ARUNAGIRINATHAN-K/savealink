@@ -1,0 +1,6 @@
+{
+  "name": "savealink",
+  "description": "Save what matters. A modern, local-first personal bookmark and visual library for links, images, articles, and collections.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
