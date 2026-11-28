@@ -4,16 +4,14 @@ import { deleteTagRecord, listTags, updateTagRecord } from '../repositories/tagR
 import { TagRecord } from '../types';
 import { isUuid } from '../utils/format';
 import { getSupabaseClient } from '../utils/supabase';
-import { enqueueSyncMutation, isOnline, markSyncSuccess } from './syncService';
+import { enqueueSyncMutation, isOnline, markSyncSuccess, upsertTagsIntoCache } from './syncService';
 
 export async function getAllTags(client?: SupabaseClient | null): Promise<TagRecord[]> {
   const sb = client ?? getSupabaseClient();
   if (sb && isOnline()) {
     try {
       const cloudTags = await listTags(sb);
-      if (cloudTags.length > 0) {
-        await db.tags.bulkPut(cloudTags);
-      }
+      await upsertTagsIntoCache(cloudTags);
       return cloudTags;
     } catch {
       // Fallback to local cache

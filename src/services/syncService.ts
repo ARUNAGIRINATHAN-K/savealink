@@ -22,6 +22,7 @@ import {
   SyncQueueItem,
   SyncState,
   SyncStatusSnapshot,
+  TagRecord,
 } from '../types';
 import { isSupabaseConfigured } from '../utils/env';
 import { isUuid } from '../utils/format';
@@ -272,6 +273,22 @@ export async function processSyncQueue(client?: SupabaseClient | null): Promise<
   return { processed, failed };
 }
 
+export async function upsertTagsIntoCache(cloudTags: TagRecord[]): Promise<void> {
+  if (cloudTags.length === 0) return;
+  const existingTags = await db.tags.toArray();
+  const cloudTagByName = new Map(cloudTags.map((t) => [t.name, t]));
+  const conflictingTagIds = existingTags
+    .filter((t) => {
+      const cloudMatch = cloudTagByName.get(t.name);
+      return cloudMatch && cloudMatch.id !== t.id;
+    })
+    .map((t) => t.id);
+  if (conflictingTagIds.length > 0) {
+    await db.tags.bulkDelete(conflictingTagIds);
+  }
+  await db.tags.bulkPut(cloudTags);
+}
+
 export async function pullCloudToCache(client?: SupabaseClient | null): Promise<boolean> {
   const sb = client ?? getSupabaseClient();
   if (!sb || !isOnline()) {
@@ -341,9 +358,7 @@ export async function pullCloudToCache(client?: SupabaseClient | null): Promise<
           await db.bookmarks.bulkDelete(staleBmIds);
         }
 
-        if (cloudTags.length > 0) {
-          await db.tags.bulkPut(cloudTags);
-        }
+        await upsertTagsIntoCache(cloudTags);
 
         if (cloudAssets.length > 0) {
           await db.assets.bulkPut(cloudAssets);
