@@ -148,14 +148,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const handleDownloadImage = useCallback(
     async (bookmark: Bookmark) => {
       if (!bookmark.imageId) {
-        showToast('Original image file is not stored locally.', 'warning');
+        showToast('Original image file is not stored in cloud storage.', 'warning');
         return;
       }
       const downloaded = await downloadUploadedImage(bookmark.imageId, bookmark.title);
       if (downloaded) {
         showToast('Image download started.', 'success');
       } else {
-        showToast('Could not locate uploaded image data in local storage.', 'error');
+        showToast('Could not locate uploaded image data in cloud storage.', 'error');
       }
     },
     [showToast]

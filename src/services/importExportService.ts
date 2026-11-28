@@ -1,24 +1,28 @@
 import { SupabaseClient } from '@supabase/supabase-js';
 import JSZip from 'jszip';
-import { db } from '../database/db';
-import { DEFAULT_SETTINGS, markInitialized } from '../database/migrations';
-import { upsertBookmarkWithTags } from '../repositories/bookmarkRepository';
-import { upsertCollection } from '../repositories/collectionRepository';
+import { listAssets } from '../repositories/assetRepository';
+import { listBookmarks, upsertBookmarkWithTags } from '../repositories/bookmarkRepository';
+import { listCollections, upsertCollection } from '../repositories/collectionRepository';
+import { formatSupabaseError, requireSupabaseClient } from '../repositories/repositoryUtils';
+import { listTags } from '../repositories/tagRepository';
 import {
   Bookmark,
   BookmarkTag,
   Collection,
   ExportPayload,
   StorageStats,
-  TagRecord,
 } from '../types';
+import { APP_VERSION, DEFAULT_SETTINGS } from '../utils/constants';
 import { generateUuid, isUuid } from '../utils/format';
-import { getSupabaseClient } from '../utils/supabase';
 import { validateImportPayload } from '../utils/validation';
-import { getAssetDownloadBlob, uploadAssetToCloudAndCache } from './assetService';
-import { isOnline, pullCloudToCache } from './syncService';
+import { deleteAssetCompletely, getAssetDownloadBlob, uploadAssetToCloud } from './assetService';
+import {
+  fetchWorkspaceSettingsFromCloud,
+  markSyncSuccess,
+  syncWorkspaceSettingsToCloud,
+} from './syncService';
 
-export const APP_VERSION = '2.0.0';
+export { APP_VERSION };
 
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -38,43 +42,36 @@ export async function exportLibraryJson(
   options?: { includeUploadedImages?: boolean },
   client?: SupabaseClient | null
 ): Promise<ExportPayload> {
-  const [bookmarks, collections, tags, bookmarkTags, settings, images, assets] = await Promise.all([
-    db.bookmarks.toArray(),
-    db.collections.toArray(),
-    db.tags.toArray(),
-    db.bookmarkTags.toArray(),
-    db.settings.get('app-settings'),
-    options?.includeUploadedImages ? db.images.toArray() : Promise.resolve([]),
-    options?.includeUploadedImages ? db.assets.toArray() : Promise.resolve([]),
+  const sb = requireSupabaseClient(client);
+  const [bookmarks, collections, tags, settings, assets] = await Promise.all([
+    listBookmarks(undefined, sb),
+    listCollections(sb),
+    listTags(sb),
+    fetchWorkspaceSettingsFromCloud(sb),
+    options?.includeUploadedImages ? listAssets(sb) : Promise.resolve([]),
   ]);
 
-  let embeddedImages: ExportPayload['embeddedImages'];
-  if (options?.includeUploadedImages) {
-    const seenIds = new Set<string>();
-    embeddedImages = [];
-
-    for (const img of images) {
-      if (img.blob) {
-        seenIds.add(img.id);
-        const dataUrl = await blobToDataUrl(img.blob);
-        embeddedImages.push({
-          id: img.id,
-          fileName: img.fileName,
-          mimeType: img.mimeType,
-          width: img.width,
-          height: img.height,
-          sizeBytes: img.sizeBytes,
-          dataUrl,
+  const tagByName = new Map(tags.map((t) => [t.name.toLowerCase(), t]));
+  const bookmarkTags: BookmarkTag[] = [];
+  for (const bm of bookmarks) {
+    for (const tagName of bm.tags) {
+      const tagRec = tagByName.get(tagName.toLowerCase());
+      if (tagRec) {
+        bookmarkTags.push({
+          id: `${bm.id}__${tagRec.id}`,
+          bookmarkId: bm.id,
+          tagId: tagRec.id,
         });
       }
     }
+  }
 
-    // Download cloud-backed assets that aren't cached as local blobs yet
+  let embeddedImages: ExportPayload['embeddedImages'];
+  if (options?.includeUploadedImages) {
+    embeddedImages = [];
     for (const asset of assets) {
-      if (seenIds.has(asset.id)) continue;
-      const downloaded = await getAssetDownloadBlob(asset.id, client);
+      const downloaded = await getAssetDownloadBlob(asset.id, sb);
       if (downloaded) {
-        seenIds.add(asset.id);
         const dataUrl = await blobToDataUrl(downloaded.blob);
         embeddedImages.push({
           id: asset.id,
@@ -97,7 +94,7 @@ export async function exportLibraryJson(
     collections,
     tags,
     bookmarkTags,
-    settings,
+    settings: settings ?? DEFAULT_SETTINGS,
     embeddedImages,
   };
 }
@@ -105,39 +102,16 @@ export async function exportLibraryJson(
 export async function exportImagesArchiveZip(
   client?: SupabaseClient | null
 ): Promise<{ blob: Blob; count: number }> {
-  const [images, assets, bookmarks] = await Promise.all([
-    db.images.toArray(),
-    db.assets.toArray(),
-    db.bookmarks.filter((b) => b.kind === 'image' && b.deletedAt === null).toArray(),
-  ]);
+  const sb = requireSupabaseClient(client);
+  const [assets, bookmarks] = await Promise.all([listAssets(sb), listBookmarks(undefined, sb)]);
 
+  const activeImageBookmarks = bookmarks.filter((b) => b.kind === 'image' && b.deletedAt === null);
   const zip = new JSZip();
   const manifest: Array<Record<string, unknown>> = [];
-  const exportedIds = new Set<string>();
-
-  for (const img of images) {
-    if (img.blob) {
-      exportedIds.add(img.id);
-      const safeName = `${img.id}_${img.fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-      zip.file(`uploaded-images/${safeName}`, img.blob);
-      manifest.push({
-        id: img.id,
-        bookmarkId: img.bookmarkId,
-        fileName: img.fileName,
-        zipPath: `uploaded-images/${safeName}`,
-        mimeType: img.mimeType,
-        width: img.width,
-        height: img.height,
-        sizeBytes: img.sizeBytes,
-      });
-    }
-  }
 
   for (const asset of assets) {
-    if (exportedIds.has(asset.id)) continue;
-    const downloaded = await getAssetDownloadBlob(asset.id, client);
+    const downloaded = await getAssetDownloadBlob(asset.id, sb);
     if (downloaded) {
-      exportedIds.add(asset.id);
       const safeName = `${asset.id}_${asset.originalFileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
       zip.file(`uploaded-images/${safeName}`, downloaded.blob);
       manifest.push({
@@ -158,10 +132,19 @@ export async function exportImagesArchiveZip(
     JSON.stringify(
       {
         app: 'savealink',
-        version: APP_VERSION,
         exportedAt: Date.now(),
-        uploadedImages: manifest,
-        imageBookmarks: bookmarks,
+        uploadedImageCount: manifest.length,
+        totalImageBookmarks: activeImageBookmarks.length,
+        uploadedFiles: manifest,
+        imageBookmarks: activeImageBookmarks.map((b) => ({
+          id: b.id,
+          title: b.title,
+          url: b.url,
+          imageId: b.imageId,
+          tags: b.tags,
+          notes: b.notes,
+          createdAt: b.createdAt,
+        })),
       },
       null,
       2
@@ -169,82 +152,92 @@ export async function exportImagesArchiveZip(
   );
 
   const blob = await zip.generateAsync({ type: 'blob' });
-  return { blob, count: exportedIds.size + bookmarks.length };
+  return { blob, count: manifest.length + activeImageBookmarks.length };
 }
 
-export interface ImportSummary {
+export async function clearAllCloudData(client?: SupabaseClient | null): Promise<void> {
+  const sb = requireSupabaseClient(client);
+  const assets = await listAssets(sb);
+
+  for (const asset of assets) {
+    try {
+      await deleteAssetCompletely(asset.id, sb);
+    } catch {
+      // Best-effort storage cleanup
+    }
+  }
+
+  const tables = ['bookmarks', 'assets', 'collections', 'tags'] as const;
+  for (const tbl of tables) {
+    const { error } = await sb.from(tbl).delete().neq('id', '00000000-0000-0000-0000-000000000000');
+    if (error) {
+      throw formatSupabaseError(error, `Failed to clear ${tbl} from cloud.`);
+    }
+  }
+
+  await syncWorkspaceSettingsToCloud({ ...DEFAULT_SETTINGS, updatedAt: Date.now() }, sb);
+  markSyncSuccess();
+}
+
+export async function importLibraryJson(
+  rawPayload: unknown,
+  mode: 'merge' | 'replace',
+  client?: SupabaseClient | null
+): Promise<{
   bookmarksAdded: number;
   bookmarksSkippedDuplicates: number;
   collectionsImported: number;
   imagesRestored: number;
-}
-
-export async function importLibraryJson(
-  rawJson: unknown,
-  mode: 'merge' | 'replace',
-  client?: SupabaseClient | null
-): Promise<ImportSummary> {
-  const validation = validateImportPayload(rawJson);
+}> {
+  const validation = validateImportPayload(rawPayload);
   if (!validation.valid || !validation.payload) {
-    throw new Error(validation.error ?? 'Invalid JSON backup file.');
+    throw new Error(validation.error ?? 'Invalid backup file.');
   }
 
+  const sb = requireSupabaseClient(client);
   const payload = validation.payload;
-  const sb = client ?? getSupabaseClient();
-  const cloudReady = Boolean(sb && isOnline());
-
-  let bookmarksAdded = 0;
-  let bookmarksSkippedDuplicates = 0;
-  let collectionsImported = 0;
-  let imagesRestored = 0;
 
   if (mode === 'replace') {
-    await db.transaction(
-      'rw',
-      [db.bookmarks, db.collections, db.tags, db.bookmarkTags, db.images, db.assets, db.syncQueue],
-      async () => {
-        await db.bookmarks.clear();
-        await db.collections.clear();
-        await db.tags.clear();
-        await db.bookmarkTags.clear();
-        await db.images.clear();
-        await db.assets.clear();
-        await db.syncQueue.clear();
-      }
-    );
-
-    if (cloudReady && sb) {
-      await sb.from('bookmark_tags').delete().neq('bookmark_id', '00000000-0000-0000-0000-000000000000');
-      await sb.from('bookmarks').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-      await sb.from('collections').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-    }
+    await clearAllCloudData(sb);
   }
 
-  const existingCols = await db.collections.toArray();
-  const colIdMap = new Map<string, string>();
-  const existingColIds = new Set(existingCols.map((c) => c.id));
+  const existingBookmarks = mode === 'merge' ? await listBookmarks(undefined, sb) : [];
+  const existingUrls = new Set(existingBookmarks.map((b) => b.normalizedUrl));
+
+  let collectionsImported = 0;
+  const collectionIdMap = new Map<string, string>();
+  const existingCollections = await listCollections(sb);
+  const existingCollectionNames = new Map(
+    existingCollections.map((c) => [c.name.toLowerCase(), c.id])
+  );
 
   for (const col of payload.collections) {
-    const targetId = isUuid(col.id) ? col.id : generateUuid();
-    colIdMap.set(col.id, targetId);
-    if (!existingColIds.has(targetId)) {
-      const normalizedCol: Collection = { ...col, id: targetId };
-      await db.collections.put(normalizedCol);
-      if (cloudReady && sb) {
-        await upsertCollection(normalizedCol, sb);
-      }
-      existingColIds.add(targetId);
-      collectionsImported++;
+    const existingByName = existingCollectionNames.get(col.name.toLowerCase());
+    if (mode === 'merge' && existingByName) {
+      collectionIdMap.set(col.id, existingByName);
+      continue;
     }
+
+    const nextId = isUuid(col.id) ? col.id : generateUuid();
+    collectionIdMap.set(col.id, nextId);
+    const colToSave: Collection = {
+      ...col,
+      id: nextId,
+      sortOrder: col.sortOrder ?? collectionsImported,
+    };
+    await upsertCollection(colToSave, sb);
+    collectionsImported++;
   }
 
-  const imgIdMap = new Map<string, { assetId: string; thumbnailUrl?: string }>();
+  let imagesRestored = 0;
+  const imageIdMap = new Map<string, string>();
+  const uploadedAssetMap = new Map<string, { publicUrl?: string; thumbnailUrl?: string }>();
+
   if (payload.embeddedImages && payload.embeddedImages.length > 0) {
     for (const emb of payload.embeddedImages) {
       try {
         const blob = await dataUrlToBlob(emb.dataUrl);
-        if (!blob.type.startsWith('image/')) continue;
-        const { asset } = await uploadAssetToCloudAndCache(
+        const { asset } = await uploadAssetToCloud(
           {
             file: blob,
             fileName: emb.fileName,
@@ -253,7 +246,11 @@ export async function importLibraryJson(
           },
           sb
         );
-        imgIdMap.set(emb.id, { assetId: asset.id, thumbnailUrl: asset.thumbnailUrl });
+        imageIdMap.set(emb.id, asset.id);
+        uploadedAssetMap.set(emb.id, {
+          publicUrl: asset.publicUrl,
+          thumbnailUrl: asset.thumbnailUrl,
+        });
         imagesRestored++;
       } catch {
         // Skip invalid embedded image
@@ -261,75 +258,38 @@ export async function importLibraryJson(
     }
   }
 
-  const existingBookmarks = await db.bookmarks.toArray();
-  const existingNormUrls = new Set(existingBookmarks.map((b) => b.normalizedUrl));
-  const existingIds = new Set(existingBookmarks.map((b) => b.id));
-  const tagRecords: TagRecord[] = [];
-  const joinRecords: BookmarkTag[] = [];
-  const existingTags = await db.tags.toArray();
-  const tagByName = new Map(existingTags.map((t) => [t.name, t]));
+  let bookmarksAdded = 0;
+  let bookmarksSkippedDuplicates = 0;
 
   for (const bm of payload.bookmarks) {
-    const targetId = isUuid(bm.id) ? bm.id : generateUuid();
-    if (
-      mode === 'merge' &&
-      (existingNormUrls.has(bm.normalizedUrl) || existingIds.has(targetId) || existingIds.has(bm.id))
-    ) {
+    if (mode === 'merge' && existingUrls.has(bm.normalizedUrl)) {
       bookmarksSkippedDuplicates++;
       continue;
     }
 
-    const mappedColId = bm.collectionId ? colIdMap.get(bm.collectionId) ?? bm.collectionId : null;
-    const mappedImg = bm.imageId ? imgIdMap.get(bm.imageId) : undefined;
-    const targetImgId = mappedImg?.assetId ?? (bm.imageId && isUuid(bm.imageId) ? bm.imageId : null);
+    const mappedCollectionId = bm.collectionId
+      ? collectionIdMap.get(bm.collectionId) ?? (isUuid(bm.collectionId) ? bm.collectionId : null)
+      : null;
+    const mappedImageId = bm.imageId
+      ? imageIdMap.get(bm.imageId) ?? (isUuid(bm.imageId) ? bm.imageId : null)
+      : null;
+    const uploadedUrls = bm.imageId ? uploadedAssetMap.get(bm.imageId) : undefined;
 
     const safeBookmark: Bookmark = {
       ...bm,
-      id: targetId,
-      collectionId: mappedColId && existingColIds.has(mappedColId) ? mappedColId : null,
-      imageId: targetImgId,
-      url: targetImgId ? `savealink-image://${targetImgId}` : bm.url,
-      thumbnailUrl: mappedImg?.thumbnailUrl || bm.thumbnailUrl,
+      id: isUuid(bm.id) ? bm.id : generateUuid(),
+      url: mappedImageId && bm.kind === 'image' ? `savealink-image://${mappedImageId}` : bm.url,
+      collectionId: mappedCollectionId,
+      imageId: mappedImageId,
+      thumbnailUrl: uploadedUrls?.thumbnailUrl || uploadedUrls?.publicUrl || bm.thumbnailUrl,
     };
 
-    await db.bookmarks.put(safeBookmark);
-    if (cloudReady && sb) {
-      await upsertBookmarkWithTags(safeBookmark, sb);
-    }
-
-    existingNormUrls.add(safeBookmark.normalizedUrl);
-    existingIds.add(safeBookmark.id);
+    await upsertBookmarkWithTags(safeBookmark, sb);
+    existingUrls.add(safeBookmark.normalizedUrl);
     bookmarksAdded++;
-
-    for (const tagName of safeBookmark.tags) {
-      const clean = tagName.trim().toLowerCase();
-      if (!clean) continue;
-      let tagRec = tagByName.get(clean);
-      if (!tagRec) {
-        tagRec = {
-          id: `tag_${clean}`,
-          name: clean,
-          createdAt: Date.now(),
-        };
-        tagByName.set(clean, tagRec);
-        tagRecords.push(tagRec);
-      }
-      joinRecords.push({
-        id: `${safeBookmark.id}__${tagRec.id}`,
-        bookmarkId: safeBookmark.id,
-        tagId: tagRec.id,
-      });
-    }
   }
 
-  if (tagRecords.length > 0) await db.tags.bulkPut(tagRecords);
-  if (joinRecords.length > 0) await db.bookmarkTags.bulkPut(joinRecords);
-
-  if (cloudReady && sb) {
-    await pullCloudToCache(sb);
-  }
-
-  markInitialized();
+  markSyncSuccess();
   return {
     bookmarksAdded,
     bookmarksSkippedDuplicates,
@@ -338,66 +298,25 @@ export async function importLibraryJson(
   };
 }
 
-export async function clearAllUserData(): Promise<void> {
-  await db.transaction(
-    'rw',
-    [db.bookmarks, db.collections, db.tags, db.bookmarkTags, db.images, db.assets, db.syncQueue, db.settings],
-    async () => {
-      await db.bookmarks.clear();
-      await db.collections.clear();
-      await db.tags.clear();
-      await db.bookmarkTags.clear();
-      await db.images.clear();
-      await db.assets.clear();
-      await db.syncQueue.clear();
-      await db.settings.put({ ...DEFAULT_SETTINGS, updatedAt: Date.now() });
-    }
-  );
-  markInitialized();
-}
+export async function getStorageStats(client?: SupabaseClient | null): Promise<StorageStats> {
+  const sb = requireSupabaseClient(client);
+  const [bookmarks, collections, assets] = await Promise.all([
+    listBookmarks(undefined, sb),
+    listCollections(sb),
+    listAssets(sb),
+  ]);
 
-export async function getStorageStats(): Promise<StorageStats> {
-  const [bookmarkCount, imageCount, assetCount, collectionCount, images, assets] =
-    await Promise.all([
-      db.bookmarks.count(),
-      db.images.count(),
-      db.assets.count(),
-      db.collections.count(),
-      db.images.toArray(),
-      db.assets.toArray(),
-    ]);
-
-  const seen = new Set<string>();
   let estimatedImageBytes = 0;
-  for (const img of images) {
-    seen.add(img.id);
-    estimatedImageBytes += (img.sizeBytes || 0) + (img.thumbnailBlob?.size || 0);
-  }
   for (const asset of assets) {
-    if (!seen.has(asset.id)) {
-      estimatedImageBytes += asset.fileSize || 0;
-    }
-  }
-
-  let totalUsedBytes: number | null = null;
-  let totalQuotaBytes: number | null = null;
-
-  if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
-    try {
-      const est = await navigator.storage.estimate();
-      totalUsedBytes = est.usage ?? null;
-      totalQuotaBytes = est.quota ?? null;
-    } catch {
-      // Storage estimate not supported
-    }
+    estimatedImageBytes += asset.fileSize || 0;
   }
 
   return {
-    bookmarkCount,
-    imageCount: Math.max(imageCount, assetCount),
-    collectionCount,
+    bookmarkCount: bookmarks.length,
+    imageCount: assets.length,
+    collectionCount: collections.length,
     estimatedImageBytes,
-    totalUsedBytes,
-    totalQuotaBytes,
+    totalUsedBytes: estimatedImageBytes,
+    totalQuotaBytes: null,
   };
 }

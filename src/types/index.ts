@@ -187,50 +187,14 @@ export interface DuplicateMatch {
 }
 
 export type SyncState =
-  | 'synced'
-  | 'pending'
+  | 'live'
   | 'syncing'
   | 'failed'
   | 'offline'
   | 'unconfigured';
 
-export type SyncEntityType = 'bookmark' | 'collection' | 'tag' | 'settings';
-export type SyncOperation = 'upsert' | 'delete';
-
-export interface SyncQueueItem {
-  id: string;
-  entityType: SyncEntityType;
-  entityId: string;
-  operation: SyncOperation;
-  payload: unknown;
-  status: 'pending' | 'failed';
-  retryCount: number;
-  lastError?: string;
-  createdAt: number;
-  updatedAt: number;
-}
-
 export interface SyncStatusSnapshot {
   state: SyncState;
-  pendingCount: number;
-  failedCount: number;
   lastSyncedAt: number | null;
   lastError: string | null;
-}
-
-export interface MigrationItemError {
-  entityType: 'collection' | 'asset' | 'bookmark' | 'tag';
-  localId: string;
-  label: string;
-  message: string;
-}
-
-export interface MigrationReport {
-  totalRecords: number;
-  successfulRecords: number;
-  failedRecords: number;
-  uploadedImages: number;
-  skippedDuplicates: number;
-  errors: MigrationItemError[];
-  completedAt: number;
 }

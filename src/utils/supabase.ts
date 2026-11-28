@@ -7,7 +7,7 @@ let cachedKeySignature = '';
 /**
  * Returns the shared Supabase client singleton when VITE_SUPABASE_URL and
  * VITE_SUPABASE_PUBLISHABLE_KEY (or VITE_SUPABASE_ANON_KEY) are configured.
- * Returns null when unconfigured so the app can fall back to local Dexie cache.
+ * Returns null when unconfigured.
  */
 export function getSupabaseClient(): SupabaseClient | null {
   const config = getSupabaseEnvConfig();

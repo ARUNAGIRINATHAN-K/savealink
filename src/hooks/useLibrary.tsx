@@ -1,16 +1,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { db } from '../database/db';
-import { DEFAULT_SETTINGS, initializeDatabase } from '../database/migrations';
 import * as bookmarkService from '../services/bookmarkService';
 import * as collectionService from '../services/collectionService';
 import * as imageService from '../services/imageService';
 import {
-  enqueueSyncMutation,
-  isOnline,
-  pullCloudToCache,
+  fetchCloudSnapshot,
   syncWorkspaceSettingsToCloud,
 } from '../services/syncService';
 import { AppSettings, Bookmark, Collection, SyncStatusSnapshot, TagRecord } from '../types';
+import { DEFAULT_SETTINGS } from '../utils/constants';
 import { getSupabaseClient } from '../utils/supabase';
 import { useSyncStatus } from './useSyncStatus';
 
@@ -37,7 +34,10 @@ interface LibraryContextValue {
   createCollection: typeof collectionService.createCollection;
   updateCollection: typeof collectionService.updateCollection;
   reorderCollections: typeof collectionService.reorderCollections;
-  deleteCollection: typeof collectionService.deleteCollection;
+  deleteCollection: (
+    id: string,
+    strategy: 'move-to-unorganized' | 'trash-bookmarks'
+  ) => Promise<void>;
   uploadImage: typeof imageService.uploadImageToLibrary;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   recordRecentSearch: (query: string) => Promise<void>;
@@ -56,29 +56,24 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [allBookmarks, allCollections, allTags, savedSettings] = await Promise.all([
-        db.bookmarks.toArray(),
-        db.collections.toArray(),
-        db.tags.orderBy('name').toArray(),
-        db.settings.get('app-settings'),
-      ]);
-
-      allCollections.sort((a, b) => {
+      const snapshot = await fetchCloudSnapshot();
+      const sortedCollections = [...snapshot.collections].sort((a, b) => {
         const orderDiff = (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
         if (orderDiff !== 0) return orderDiff;
         return a.name.localeCompare(b.name);
       });
 
-      setBookmarks(allBookmarks);
-      setCollections(allCollections);
-      setTags(allTags);
-      if (savedSettings) {
-        settingsRef.current = savedSettings;
-        setSettings(savedSettings);
+      imageService.primeAssetUrlCache(snapshot.assets);
+      setBookmarks(snapshot.bookmarks);
+      setCollections(sortedCollections);
+      setTags(snapshot.tags);
+      if (snapshot.settings) {
+        settingsRef.current = snapshot.settings;
+        setSettings(snapshot.settings);
       }
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to access library database.');
+      setError(err instanceof Error ? err.message : 'Failed to load cloud library.');
     }
   }, []);
 
@@ -88,18 +83,8 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     (async () => {
       try {
-        await initializeDatabase();
-        if (getSupabaseClient() && isOnline()) {
-          await pullCloudToCache();
-        }
         if (active) {
           await loadAll();
-        }
-      } catch (err) {
-        if (active) {
-          setError(
-            err instanceof Error ? err.message : 'Unable to initialize library database.'
-          );
         }
       } finally {
         if (active) {
@@ -109,6 +94,40 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     })();
     return () => {
       active = false;
+    };
+  }, [loadAll]);
+
+  // Live Supabase Realtime subscription for cross-tab and multi-device updates
+  useEffect(() => {
+    const sb = getSupabaseClient();
+    if (!sb) return;
+
+    let refreshTimer: number | null = null;
+    const scheduleRefresh = () => {
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer);
+      }
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = null;
+        void loadAll();
+      }, 250);
+    };
+
+    const channel = sb
+      .channel('savealink-live-workspace')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'bookmarks' }, scheduleRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'collections' }, scheduleRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'tags' }, scheduleRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'bookmark_tags' }, scheduleRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'assets' }, scheduleRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'workspace_settings' }, scheduleRefresh)
+      .subscribe();
+
+    return () => {
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer);
+      }
+      void sb.removeChannel(channel);
     };
   }, [loadAll]);
 
@@ -150,16 +169,18 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
 
   const softDeleteBookmark = useCallback(
     async (id: string) => {
-      await bookmarkService.softDeleteBookmark(id);
+      const updated = await bookmarkService.softDeleteBookmark(id);
       await loadAll();
+      return updated;
     },
     [loadAll]
   );
 
   const restoreBookmark = useCallback(
     async (id: string) => {
-      await bookmarkService.restoreBookmark(id);
+      const updated = await bookmarkService.restoreBookmark(id);
       await loadAll();
+      return updated;
     },
     [loadAll]
   );
@@ -231,28 +252,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     };
     settingsRef.current = nextSettings;
     setSettings(nextSettings);
-    await db.settings.put(nextSettings);
-
-    const sb = getSupabaseClient();
-    if (sb && isOnline()) {
-      try {
-        await syncWorkspaceSettingsToCloud(nextSettings, sb);
-      } catch {
-        await enqueueSyncMutation({
-          entityType: 'settings',
-          entityId: 'app-settings',
-          operation: 'upsert',
-          payload: nextSettings,
-        });
-      }
-    } else if (sb) {
-      await enqueueSyncMutation({
-        entityType: 'settings',
-        entityId: 'app-settings',
-        operation: 'upsert',
-        payload: nextSettings,
-      });
-    }
+    await syncWorkspaceSettingsToCloud(nextSettings);
   }, []);
 
   const recordRecentSearch = useCallback(

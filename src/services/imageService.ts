@@ -1,14 +1,20 @@
 import { SupabaseClient } from '@supabase/supabase-js';
-import { db } from '../database/db';
 import { getAssetById, updateAssetBookmarkId } from '../repositories/assetRepository';
 import { AssetRecord, Bookmark, ImageRecord } from '../types';
 import { getSupabaseClient } from '../utils/supabase';
-import {
-  getAssetDownloadBlob,
-  uploadAssetToCloudAndCache,
-} from './assetService';
+import { getAssetDownloadBlob, uploadAssetToCloud } from './assetService';
 import { createBookmark } from './bookmarkService';
-import { isOnline } from './syncService';
+
+const assetUrlCache = new Map<string, { publicUrl?: string; thumbnailUrl?: string }>();
+
+export function primeAssetUrlCache(assets: AssetRecord[]): void {
+  for (const asset of assets) {
+    assetUrlCache.set(asset.id, {
+      publicUrl: asset.publicUrl,
+      thumbnailUrl: asset.thumbnailUrl,
+    });
+  }
+}
 
 export async function uploadImageToLibrary(
   params: {
@@ -22,7 +28,7 @@ export async function uploadImageToLibrary(
   },
   client?: SupabaseClient | null
 ): Promise<{ bookmark: Bookmark; image: ImageRecord; asset: AssetRecord }> {
-  const { asset, imageRecord } = await uploadAssetToCloudAndCache(
+  const { asset, imageRecord } = await uploadAssetToCloud(
     {
       file: params.file,
       fileName: params.file.name,
@@ -32,6 +38,11 @@ export async function uploadImageToLibrary(
     },
     client
   );
+
+  assetUrlCache.set(asset.id, {
+    publicUrl: asset.publicUrl,
+    thumbnailUrl: asset.thumbnailUrl,
+  });
 
   const fallbackName = params.file.name.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' ');
   const bookmark = await createBookmark(
@@ -52,16 +63,10 @@ export async function uploadImageToLibrary(
     client
   );
 
-  await db.images.update(asset.id, { bookmarkId: bookmark.id });
-  await db.assets.update(asset.id, { bookmarkId: bookmark.id, updatedAt: Date.now() });
-
-  const sb = client ?? getSupabaseClient();
-  if (sb && isOnline() && asset.storagePath) {
-    try {
-      await updateAssetBookmarkId(asset.id, bookmark.id, sb);
-    } catch {
-      // Non-fatal: bookmark already references image_id
-    }
+  try {
+    await updateAssetBookmarkId(asset.id, bookmark.id, client);
+  } catch {
+    // Non-fatal: bookmark already references image_id
   }
 
   return {
@@ -76,7 +81,7 @@ export async function uploadCollectionCoverImage(
   collectionId?: string | null,
   client?: SupabaseClient | null
 ): Promise<AssetRecord> {
-  const { asset } = await uploadAssetToCloudAndCache(
+  const { asset } = await uploadAssetToCloud(
     {
       file,
       fileName: file.name,
@@ -86,6 +91,10 @@ export async function uploadCollectionCoverImage(
     },
     client
   );
+  assetUrlCache.set(asset.id, {
+    publicUrl: asset.publicUrl,
+    thumbnailUrl: asset.thumbnailUrl,
+  });
   return asset;
 }
 
@@ -94,70 +103,59 @@ export async function getImageBlobUrl(
   preferThumbnail = true,
   client?: SupabaseClient | null
 ): Promise<{ url: string | null; isObjectUrl: boolean }> {
-  const record = await db.images.get(imageId);
-  if (record) {
-    const blob = preferThumbnail && record.thumbnailBlob ? record.thumbnailBlob : record.blob;
-    if (blob && typeof URL !== 'undefined' && URL.createObjectURL) {
-      return { url: URL.createObjectURL(blob), isObjectUrl: true };
-    }
-    const cachedRemote = preferThumbnail
-      ? record.thumbnailUrl || record.publicUrl
-      : record.publicUrl || record.thumbnailUrl;
-    if (cachedRemote) {
-      return { url: cachedRemote, isObjectUrl: false };
-    }
-  }
-
-  const cachedAsset = await db.assets.get(imageId);
-  if (cachedAsset) {
-    const remote = preferThumbnail
-      ? cachedAsset.thumbnailUrl || cachedAsset.publicUrl
-      : cachedAsset.publicUrl || cachedAsset.thumbnailUrl;
-    if (remote) {
-      return { url: remote, isObjectUrl: false };
+  const cached = assetUrlCache.get(imageId);
+  if (cached) {
+    const url = preferThumbnail
+      ? cached.thumbnailUrl || cached.publicUrl
+      : cached.publicUrl || cached.thumbnailUrl;
+    if (url) {
+      return { url, isObjectUrl: false };
     }
   }
 
   const sb = client ?? getSupabaseClient();
-  if (sb && isOnline()) {
-    try {
-      const asset = await getAssetById(imageId, sb);
-      if (asset) {
-        await db.assets.put(asset);
-        const remote = preferThumbnail
-          ? asset.thumbnailUrl || asset.publicUrl
-          : asset.publicUrl || asset.thumbnailUrl;
-        if (remote) {
-          return { url: remote, isObjectUrl: false };
-        }
+  if (!sb) {
+    return { url: null, isObjectUrl: false };
+  }
+
+  try {
+    const asset = await getAssetById(imageId, sb);
+    if (asset) {
+      assetUrlCache.set(asset.id, {
+        publicUrl: asset.publicUrl,
+        thumbnailUrl: asset.thumbnailUrl,
+      });
+      const remote = preferThumbnail
+        ? asset.thumbnailUrl || asset.publicUrl
+        : asset.publicUrl || asset.thumbnailUrl;
+      if (remote) {
+        return { url: remote, isObjectUrl: false };
       }
-    } catch {
-      // Fallback gracefully
     }
+  } catch {
+    // Fallback gracefully
   }
 
   return { url: null, isObjectUrl: false };
 }
 
-export async function getImageRecord(imageId: string): Promise<ImageRecord | undefined> {
-  return db.images.get(imageId);
-}
-
 export async function downloadUploadedImage(
   imageId: string,
-  fallbackName = 'image',
+  preferredFileName?: string,
   client?: SupabaseClient | null
 ): Promise<boolean> {
-  const downloaded = await getAssetDownloadBlob(imageId, client);
-  if (!downloaded) return false;
+  const result = await getAssetDownloadBlob(imageId, client);
+  if (!result) {
+    return false;
+  }
 
-  const objectUrl = URL.createObjectURL(downloaded.blob);
-  const link = document.createElement('a');
-  link.href = objectUrl;
-  link.download = downloaded.fileName || fallbackName;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(objectUrl);
+  const url = URL.createObjectURL(result.blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = preferredFileName?.trim() || result.fileName || 'savealink-image';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
   return true;
 }

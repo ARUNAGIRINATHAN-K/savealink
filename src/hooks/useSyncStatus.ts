@@ -1,27 +1,25 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   getSyncStatusSnapshot,
-  pullCloudToCache,
-  refreshSyncCounters,
+  refreshConnectionStatus,
   subscribeSyncStatus,
 } from '../services/syncService';
 import { SyncStatusSnapshot } from '../types';
 
-export function useSyncStatus(onSynced?: () => Promise<void>) {
+export function useSyncStatus(onRefresh?: () => Promise<void>) {
   const [status, setStatus] = useState<SyncStatusSnapshot>(() => getSyncStatusSnapshot());
 
   useEffect(() => {
     const unsubscribe = subscribeSyncStatus(setStatus);
-    void refreshSyncCounters();
+    refreshConnectionStatus();
 
     const handleOnline = () => {
-      void pullCloudToCache().then((ok) => {
-        if (ok && onSynced) void onSynced();
-      });
+      refreshConnectionStatus();
+      if (onRefresh) void onRefresh();
     };
 
     const handleOffline = () => {
-      void refreshSyncCounters();
+      refreshConnectionStatus();
     };
 
     window.addEventListener('online', handleOnline);
@@ -32,16 +30,17 @@ export function useSyncStatus(onSynced?: () => Promise<void>) {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, [onSynced]);
+  }, [onRefresh]);
 
   const syncNow = useCallback(async () => {
-    const ok = await pullCloudToCache();
-    if (ok && onSynced) {
-      await onSynced();
+    if (!onRefresh) return false;
+    try {
+      await onRefresh();
+      return true;
+    } catch {
+      return false;
     }
-    return ok;
-  }, [onSynced]);
+  }, [onRefresh]);
 
   return { status, syncNow };
 }
-

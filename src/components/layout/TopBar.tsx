@@ -34,41 +34,29 @@ export function TopBar({
         return (
           <span
             className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-200/80"
-            title="Syncing with Supabase cloud"
+            title="Refreshing live Supabase cloud data"
           >
             <RefreshCw className="w-3.5 h-3.5 animate-spin" />
             Syncing
           </span>
-        );
-      case 'pending':
-        return (
-          <button
-            type="button"
-            onClick={() => void syncNow()}
-            title="Pending local changes — click to sync now"
-            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Pending ({syncStatus.pendingCount})
-          </button>
         );
       case 'failed':
         return (
           <button
             type="button"
             onClick={() => void syncNow()}
-            title={syncStatus.lastError ?? 'Cloud sync failed — click to retry'}
+            title={syncStatus.lastError ?? 'Cloud connection failed — click to retry'}
             className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 transition-colors"
           >
             <AlertCircle className="w-3.5 h-3.5" />
-            Sync error
+            Connection error
           </button>
         );
       case 'offline':
         return (
           <span
             className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-200"
-            title="Offline — changes are cached locally and will sync when back online"
+            title="Offline — internet connection required for live cloud access"
           >
             <CloudOff className="w-3.5 h-3.5" />
             Offline
@@ -77,24 +65,24 @@ export function TopBar({
       case 'unconfigured':
         return (
           <span
-            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-200"
-            title="Supabase environment variables not configured — using local IndexedDB"
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200"
+            title="Supabase environment variables not configured"
           >
             <CloudOff className="w-3.5 h-3.5" />
-            Local only
+            Not configured
           </span>
         );
-      case 'synced':
+      case 'live':
       default:
         return (
           <button
             type="button"
             onClick={() => void syncNow()}
-            title="Synced with Supabase cloud — click to refresh"
+            title="Live Supabase cloud connection — click to refresh"
             className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/80 hover:bg-emerald-100/70 transition-colors"
           >
             <Cloud className="w-3.5 h-3.5" />
-            Synced
+            Live
           </button>
         );
     }

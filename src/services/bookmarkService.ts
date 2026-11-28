@@ -1,27 +1,25 @@
 import { SupabaseClient } from '@supabase/supabase-js';
-import { db } from '../database/db';
 import {
   deleteBookmarkRecord,
   deleteBookmarksBatch,
+  getBookmarkById,
+  listBookmarks,
   searchBookmarksCloud,
   upsertBookmarkWithTags,
 } from '../repositories/bookmarkRepository';
+import { requireSupabaseClient } from '../repositories/repositoryUtils';
 import {
   Bookmark,
-  BookmarkTag,
   ContentCategory,
   DuplicateMatch,
   FilterCriteria,
   ItemKind,
-  TagRecord,
 } from '../types';
-import { generateId, generateUuid, isUuid } from '../utils/format';
-import { filterAndSortBookmarks } from '../utils/search';
-import { getSupabaseClient } from '../utils/supabase';
+import { generateUuid } from '../utils/format';
 import { extractDomain, isSafeHttpUrl, validateAndNormalizeUrl } from '../utils/url';
 import { sanitizeTextInput } from '../utils/validation';
 import { deleteAssetCompletely } from './assetService';
-import { enqueueSyncMutation, isOnline, markSyncSuccess } from './syncService';
+import { markSyncSuccess } from './syncService';
 
 export {
   createCollection,
@@ -61,84 +59,24 @@ export interface UpdateBookmarkInput {
   imageId?: string | null;
 }
 
-async function syncLocalBookmarkTags(bookmarkId: string, tags: string[]): Promise<void> {
-  await db.bookmarkTags.where('bookmarkId').equals(bookmarkId).delete();
-  const cleanTags = Array.from(
+function cleanTagList(tags: string[]): string[] {
+  return Array.from(
     new Set(tags.map((t) => t.trim().replace(/^#+/, '').toLowerCase()).filter(Boolean))
   );
-
-  const now = Date.now();
-  const tagRecords: TagRecord[] = [];
-  const joins: BookmarkTag[] = [];
-
-  for (const name of cleanTags) {
-    let existing = await db.tags.where('name').equals(name).first();
-    if (!existing) {
-      existing = {
-        id: generateId('tag'),
-        name,
-        createdAt: now,
-      };
-      tagRecords.push(existing);
-    }
-    joins.push({
-      id: `${bookmarkId}__${existing.id}`,
-      bookmarkId,
-      tagId: existing.id,
-    });
-  }
-
-  if (tagRecords.length > 0) {
-    await db.tags.bulkPut(tagRecords);
-  }
-  if (joins.length > 0) {
-    await db.bookmarkTags.bulkPut(joins);
-  }
-}
-
-async function persistBookmarkCloudOrQueue(
-  bookmark: Bookmark,
-  client?: SupabaseClient | null
-): Promise<Bookmark> {
-  const sb = client ?? getSupabaseClient();
-  if (sb && isOnline() && isUuid(bookmark.id)) {
-    try {
-      const saved = await upsertBookmarkWithTags(bookmark, sb);
-      await db.bookmarks.put(saved);
-      markSyncSuccess();
-      return saved;
-    } catch (err) {
-      await enqueueSyncMutation({
-        entityType: 'bookmark',
-        entityId: bookmark.id,
-        operation: 'upsert',
-        payload: bookmark,
-        lastError: err instanceof Error ? err.message : undefined,
-      });
-    }
-  } else if (sb && isUuid(bookmark.id)) {
-    await enqueueSyncMutation({
-      entityType: 'bookmark',
-      entityId: bookmark.id,
-      operation: 'upsert',
-      payload: bookmark,
-    });
-  }
-  return bookmark;
 }
 
 export async function findDuplicateBookmark(
   rawUrl: string,
-  excludeId?: string
+  excludeId?: string,
+  client?: SupabaseClient | null
 ): Promise<DuplicateMatch | null> {
   const check = validateAndNormalizeUrl(rawUrl);
   if (!check.valid) return null;
 
-  const all = await db.bookmarks
-    .filter((b) => b.deletedAt === null && b.id !== excludeId)
-    .toArray();
-
+  const sb = requireSupabaseClient(client);
+  const all = await listBookmarks(undefined, sb);
   for (const item of all) {
+    if (item.deletedAt !== null || item.id === excludeId) continue;
     if (item.url === check.sanitizedUrl) {
       return { existing: item, matchType: 'exact-url' };
     }
@@ -153,25 +91,15 @@ export async function searchBookmarks(
   criteria: FilterCriteria,
   client?: SupabaseClient | null
 ): Promise<Bookmark[]> {
-  const sb = client ?? getSupabaseClient();
-  if (sb && isOnline()) {
-    try {
-      return await searchBookmarksCloud(criteria, sb);
-    } catch {
-      // Fall back to local Dexie cache
-    }
-  }
-  const [allBookmarks, allCollections] = await Promise.all([
-    db.bookmarks.toArray(),
-    db.collections.toArray(),
-  ]);
-  return filterAndSortBookmarks(allBookmarks, allCollections, criteria);
+  const sb = requireSupabaseClient(client);
+  return searchBookmarksCloud(criteria, sb);
 }
 
 export async function createBookmark(
   input: CreateBookmarkInput,
   client?: SupabaseClient | null
 ): Promise<Bookmark> {
+  const sb = requireSupabaseClient(client);
   const isInternalImage =
     input.url.startsWith('savealink-image://') || input.url.startsWith('/src/assets/');
   let finalUrl = input.url;
@@ -179,31 +107,29 @@ export async function createBookmark(
   let domain = extractDomain(input.url);
 
   if (!isInternalImage) {
-    const validated = validateAndNormalizeUrl(input.url);
-    if (!validated.valid) {
-      throw new Error(validated.error ?? 'Invalid URL');
+    const check = validateAndNormalizeUrl(input.url);
+    if (!check.valid) {
+      throw new Error(check.error ?? 'Invalid URL.');
     }
-    finalUrl = validated.sanitizedUrl;
-    normalizedUrl = validated.normalizedUrl;
-    domain = validated.domain;
+    finalUrl = check.sanitizedUrl;
+    normalizedUrl = check.normalizedUrl;
+    domain = extractDomain(finalUrl);
   }
 
+  const title = sanitizeTextInput(input.title, 240) || domain || 'Untitled';
   const now = Date.now();
-  const cleanTags = Array.from(
-    new Set((input.tags ?? []).map((t) => t.trim().replace(/^#+/, '').toLowerCase()).filter(Boolean))
-  );
+  const cleanTags = cleanTagList(input.tags ?? []);
 
   const bookmark: Bookmark = {
     id: generateUuid(),
-    title: sanitizeTextInput(input.title, 400) || domain || 'Untitled Bookmark',
+    title,
     url: finalUrl,
     normalizedUrl,
-    domain,
+    domain: isInternalImage ? 'local-library' : domain,
     description: sanitizeTextInput(input.description ?? '', 2000),
     thumbnailUrl:
       input.thumbnailUrl && isSafeHttpUrl(input.thumbnailUrl) ? input.thumbnailUrl.trim() : '',
-    faviconUrl:
-      input.faviconUrl && isSafeHttpUrl(input.faviconUrl) ? input.faviconUrl.trim() : '',
+    faviconUrl: input.faviconUrl && isSafeHttpUrl(input.faviconUrl) ? input.faviconUrl.trim() : '',
     category: input.category ?? (input.kind === 'image' ? 'image' : 'website'),
     kind: input.kind ?? 'link',
     collectionId: input.collectionId ?? null,
@@ -211,18 +137,15 @@ export async function createBookmark(
     notes: sanitizeTextInput(input.notes ?? '', 8000),
     isFavorite: Boolean(input.isFavorite),
     imageId: input.imageId ?? null,
-    sourceInfo: input.sourceInfo,
+    sourceInfo: input.sourceInfo ? sanitizeTextInput(input.sourceInfo, 240) : undefined,
     createdAt: now,
     updatedAt: now,
     deletedAt: null,
   };
 
-  await db.transaction('rw', [db.bookmarks, db.tags, db.bookmarkTags], async () => {
-    await db.bookmarks.add(bookmark);
-    await syncLocalBookmarkTags(bookmark.id, cleanTags);
-  });
-
-  return persistBookmarkCloudOrQueue(bookmark, client);
+  const saved = await upsertBookmarkWithTags(bookmark, sb);
+  markSyncSuccess();
+  return saved;
 }
 
 export async function updateBookmark(
@@ -230,48 +153,42 @@ export async function updateBookmark(
   patch: UpdateBookmarkInput,
   client?: SupabaseClient | null
 ): Promise<Bookmark> {
-  const existing = await db.bookmarks.get(id);
+  const sb = requireSupabaseClient(client);
+  const existing = await getBookmarkById(id, sb);
   if (!existing) {
     throw new Error('Bookmark not found.');
   }
 
   let nextUrl = existing.url;
-  let nextNormalizedUrl = existing.normalizedUrl;
+  let nextNormalized = existing.normalizedUrl;
   let nextDomain = existing.domain;
 
   if (patch.url !== undefined && patch.url !== existing.url) {
-    const isInternal =
+    const isInternalImage =
       patch.url.startsWith('savealink-image://') || patch.url.startsWith('/src/assets/');
-    if (!isInternal) {
-      const validated = validateAndNormalizeUrl(patch.url);
-      if (!validated.valid) {
-        throw new Error(validated.error ?? 'Invalid URL');
-      }
-      nextUrl = validated.sanitizedUrl;
-      nextNormalizedUrl = validated.normalizedUrl;
-      nextDomain = validated.domain;
+    if (!isInternalImage) {
+      const check = validateAndNormalizeUrl(patch.url);
+      if (!check.valid) throw new Error(check.error ?? 'Invalid URL.');
+      nextUrl = check.sanitizedUrl;
+      nextNormalized = check.normalizedUrl;
+      nextDomain = extractDomain(nextUrl);
     } else {
       nextUrl = patch.url;
-      nextNormalizedUrl = patch.url.toLowerCase();
-      nextDomain = extractDomain(patch.url);
+      nextNormalized = patch.url.toLowerCase();
+      nextDomain = 'local-library';
     }
   }
 
-  const nextTags =
-    patch.tags !== undefined
-      ? Array.from(
-          new Set(patch.tags.map((t) => t.trim().replace(/^#+/, '').toLowerCase()).filter(Boolean))
-        )
-      : existing.tags;
+  const nextTags = patch.tags !== undefined ? cleanTagList(patch.tags) : existing.tags;
 
   const updated: Bookmark = {
     ...existing,
     title:
       patch.title !== undefined
-        ? sanitizeTextInput(patch.title, 400) || nextDomain || existing.title
+        ? sanitizeTextInput(patch.title, 240) || existing.title
         : existing.title,
     url: nextUrl,
-    normalizedUrl: nextNormalizedUrl,
+    normalizedUrl: nextNormalized,
     domain: nextDomain,
     description:
       patch.description !== undefined
@@ -299,29 +216,26 @@ export async function updateBookmark(
     updatedAt: Date.now(),
   };
 
-  await db.transaction('rw', [db.bookmarks, db.tags, db.bookmarkTags], async () => {
-    await db.bookmarks.put(updated);
-    if (patch.tags !== undefined) {
-      await syncLocalBookmarkTags(id, nextTags);
-    }
-  });
-
-  return persistBookmarkCloudOrQueue(updated, client);
+  const saved = await upsertBookmarkWithTags(updated, sb);
+  markSyncSuccess();
+  return saved;
 }
 
 export async function toggleFavorite(
   id: string,
   client?: SupabaseClient | null
 ): Promise<Bookmark> {
-  const existing = await db.bookmarks.get(id);
+  const sb = requireSupabaseClient(client);
+  const existing = await getBookmarkById(id, sb);
   if (!existing) throw new Error('Bookmark not found.');
   const updated: Bookmark = {
     ...existing,
     isFavorite: !existing.isFavorite,
     updatedAt: Date.now(),
   };
-  await db.bookmarks.put(updated);
-  return persistBookmarkCloudOrQueue(updated, client);
+  const saved = await upsertBookmarkWithTags(updated, sb);
+  markSyncSuccess();
+  return saved;
 }
 
 export async function moveBookmarkToCollection(
@@ -335,114 +249,76 @@ export async function moveBookmarkToCollection(
 export async function softDeleteBookmark(
   id: string,
   client?: SupabaseClient | null
-): Promise<void> {
-  const existing = await db.bookmarks.get(id);
-  if (!existing) return;
+): Promise<Bookmark> {
+  const sb = requireSupabaseClient(client);
+  const existing = await getBookmarkById(id, sb);
+  if (!existing) throw new Error('Bookmark not found.');
   const now = Date.now();
   const updated: Bookmark = {
     ...existing,
     deletedAt: now,
     updatedAt: now,
   };
-  await db.bookmarks.put(updated);
-  await persistBookmarkCloudOrQueue(updated, client);
+  const saved = await upsertBookmarkWithTags(updated, sb);
+  markSyncSuccess();
+  return saved;
 }
 
 export async function restoreBookmark(
   id: string,
   client?: SupabaseClient | null
-): Promise<void> {
-  const existing = await db.bookmarks.get(id);
-  if (!existing) return;
+): Promise<Bookmark> {
+  const sb = requireSupabaseClient(client);
+  const existing = await getBookmarkById(id, sb);
+  if (!existing) throw new Error('Bookmark not found.');
   const updated: Bookmark = {
     ...existing,
     deletedAt: null,
     updatedAt: Date.now(),
   };
-  await db.bookmarks.put(updated);
-  await persistBookmarkCloudOrQueue(updated, client);
+  const saved = await upsertBookmarkWithTags(updated, sb);
+  markSyncSuccess();
+  return saved;
 }
 
 export async function permanentlyDeleteBookmark(
   id: string,
   client?: SupabaseClient | null
 ): Promise<void> {
-  const existing = await db.bookmarks.get(id);
-  await db.transaction('rw', [db.bookmarks, db.bookmarkTags], async () => {
-    await db.bookmarks.delete(id);
-    await db.bookmarkTags.where('bookmarkId').equals(id).delete();
-  });
+  const sb = requireSupabaseClient(client);
+  const existing = await getBookmarkById(id, sb);
 
   if (existing?.imageId) {
-    await deleteAssetCompletely(existing.imageId, client);
+    try {
+      await deleteAssetCompletely(existing.imageId, sb);
+    } catch {
+      // Best-effort asset cleanup
+    }
   }
 
-  const sb = client ?? getSupabaseClient();
-  if (sb && isOnline() && isUuid(id)) {
-    try {
-      await deleteBookmarkRecord(id, sb);
-      markSyncSuccess();
-    } catch (err) {
-      await enqueueSyncMutation({
-        entityType: 'bookmark',
-        entityId: id,
-        operation: 'delete',
-        payload: { id },
-        lastError: err instanceof Error ? err.message : undefined,
-      });
-    }
-  } else if (sb && isUuid(id)) {
-    await enqueueSyncMutation({
-      entityType: 'bookmark',
-      entityId: id,
-      operation: 'delete',
-      payload: { id },
-    });
-  }
+  await deleteBookmarkRecord(id, sb);
+  markSyncSuccess();
 }
 
 export async function emptyTrash(client?: SupabaseClient | null): Promise<number> {
-  const trashed = await db.bookmarks.filter((b) => b.deletedAt !== null).toArray();
-  const ids = trashed.map((b) => b.id);
-  const imageIds = trashed.map((b) => b.imageId).filter((id): id is string => Boolean(id));
+  const sb = requireSupabaseClient(client);
+  const all = await listBookmarks(undefined, sb);
+  const trashed = all.filter((b) => b.deletedAt !== null);
 
-  await db.transaction('rw', [db.bookmarks, db.bookmarkTags], async () => {
-    await db.bookmarks.bulkDelete(ids);
-    for (const id of ids) {
-      await db.bookmarkTags.where('bookmarkId').equals(id).delete();
-    }
-  });
-
-  for (const imageId of imageIds) {
-    await deleteAssetCompletely(imageId, client);
-  }
-
-  const cloudIds = ids.filter((id) => isUuid(id));
-  const sb = client ?? getSupabaseClient();
-  if (sb && isOnline() && cloudIds.length > 0) {
-    try {
-      await deleteBookmarksBatch(cloudIds, sb);
-      markSyncSuccess();
-    } catch {
-      for (const id of cloudIds) {
-        await enqueueSyncMutation({
-          entityType: 'bookmark',
-          entityId: id,
-          operation: 'delete',
-          payload: { id },
-        });
+  for (const item of trashed) {
+    if (item.imageId) {
+      try {
+        await deleteAssetCompletely(item.imageId, sb);
+      } catch {
+        // Best-effort cleanup
       }
     }
-  } else if (sb && cloudIds.length > 0) {
-    for (const id of cloudIds) {
-      await enqueueSyncMutation({
-        entityType: 'bookmark',
-        entityId: id,
-        operation: 'delete',
-        payload: { id },
-      });
-    }
   }
 
+  const ids = trashed.map((b) => b.id);
+  if (ids.length > 0) {
+    await deleteBookmarksBatch(ids, sb);
+  }
+  markSyncSuccess();
   return ids.length;
 }

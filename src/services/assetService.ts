@@ -1,13 +1,12 @@
 import { SupabaseClient } from '@supabase/supabase-js';
-import { db } from '../database/db';
 import {
   deleteAssetRecord,
   getAssetById,
   upsertAsset,
 } from '../repositories/assetRepository';
+import { requireSupabaseClient } from '../repositories/repositoryUtils';
 import { AssetRecord, AssetType, ImageRecord } from '../types';
 import { generateUuid } from '../utils/format';
-import { getSupabaseClient } from '../utils/supabase';
 import {
   downloadStorageBlob,
   removeStorageObjectSafe,
@@ -67,7 +66,7 @@ export async function readImageDimensionsAndThumbnail(
   });
 }
 
-export async function uploadAssetToCloudAndCache(
+export async function uploadAssetToCloud(
   params: {
     file: File | Blob;
     fileName: string;
@@ -78,6 +77,11 @@ export async function uploadAssetToCloudAndCache(
   },
   client?: SupabaseClient | null
 ): Promise<{ asset: AssetRecord; imageRecord: ImageRecord }> {
+  if (!isOnline()) {
+    throw new Error('Cannot upload images while offline.');
+  }
+  const sb = requireSupabaseClient(client);
+
   const fileCheck = await validateImageUploadStrict({
     type: params.file.type,
     size: params.file.size,
@@ -92,196 +96,100 @@ export async function uploadAssetToCloudAndCache(
   const { width, height, thumbnailBlob } = await readImageDimensionsAndThumbnail(params.file);
   const assetId = generateUuid();
   const now = Date.now();
-  const sb = client ?? getSupabaseClient();
 
-  let bucket: string = params.bucket;
-  let storagePath = '';
-  let thumbnailBucket: string | null = null;
-  let thumbnailPath: string | null = null;
-  let publicUrl: string | undefined;
-  let thumbnailUrl: string | undefined;
-
-  if (sb && isOnline()) {
-    const uploaded = await uploadImageWithThumbnail(
-      {
-        assetId,
-        bucket: params.bucket,
-        file: params.file,
-        mimeType: fileCheck.mimeType,
-        extension: fileCheck.extension,
-        thumbnailBlob,
-      },
-      sb
-    );
-
-    bucket = uploaded.bucket;
-    storagePath = uploaded.storagePath;
-    thumbnailBucket = uploaded.thumbnailBucket ?? null;
-    thumbnailPath = uploaded.thumbnailPath ?? null;
-    publicUrl = uploaded.publicUrl;
-    thumbnailUrl = uploaded.thumbnailUrl;
-
-    const assetRow: AssetRecord = {
-      id: assetId,
-      bookmarkId: params.bookmarkId ?? null,
-      collectionId: params.collectionId ?? null,
-      bucket,
-      storagePath,
-      thumbnailBucket,
-      thumbnailPath,
-      originalFileName: params.fileName,
+  const uploaded = await uploadImageWithThumbnail(
+    {
+      assetId,
+      bucket: params.bucket,
+      file: params.file,
       mimeType: fileCheck.mimeType,
-      fileSize: params.file.size,
-      width: width || null,
-      height: height || null,
-      assetType: params.assetType,
-      publicUrl,
-      thumbnailUrl,
-      createdAt: now,
-      updatedAt: now,
-    };
+      extension: fileCheck.extension,
+      thumbnailBlob,
+    },
+    sb
+  );
 
-    try {
-      const savedAsset = await upsertAsset(assetRow, sb);
-      await db.assets.put(savedAsset);
-
-      const imageRecord: ImageRecord = {
-        id: assetId,
-        bookmarkId: params.bookmarkId ?? null,
-        fileName: params.fileName,
-        mimeType: fileCheck.mimeType,
-        sizeBytes: params.file.size,
-        width,
-        height,
-        blob: params.file,
-        thumbnailBlob,
-        bucket,
-        storagePath,
-        thumbnailBucket: thumbnailBucket ?? undefined,
-        thumbnailPath: thumbnailPath ?? undefined,
-        publicUrl: savedAsset.publicUrl,
-        thumbnailUrl: savedAsset.thumbnailUrl,
-        createdAt: now,
-      };
-      await db.images.put(imageRecord);
-
-      return { asset: savedAsset, imageRecord };
-    } catch (err) {
-      // Clean up orphaned storage objects if DB metadata insert failed
-      await removeStorageObjectSafe(bucket, storagePath, sb);
-      if (thumbnailBucket && thumbnailPath) {
-        await removeStorageObjectSafe(thumbnailBucket, thumbnailPath, sb);
-      }
-      throw err;
-    }
-  }
-
-  // Local-only fallback when offline or Supabase unconfigured
-  const localAsset: AssetRecord = {
+  const assetRow: AssetRecord = {
     id: assetId,
     bookmarkId: params.bookmarkId ?? null,
     collectionId: params.collectionId ?? null,
-    bucket,
-    storagePath: '',
-    thumbnailBucket: null,
-    thumbnailPath: null,
+    bucket: uploaded.bucket,
+    storagePath: uploaded.storagePath,
+    thumbnailBucket: uploaded.thumbnailBucket ?? null,
+    thumbnailPath: uploaded.thumbnailPath ?? null,
     originalFileName: params.fileName,
     mimeType: fileCheck.mimeType,
     fileSize: params.file.size,
     width: width || null,
     height: height || null,
     assetType: params.assetType,
+    publicUrl: uploaded.publicUrl,
+    thumbnailUrl: uploaded.thumbnailUrl,
     createdAt: now,
     updatedAt: now,
   };
 
-  const imageRecord: ImageRecord = {
-    id: assetId,
-    bookmarkId: params.bookmarkId ?? null,
-    fileName: params.fileName,
-    mimeType: fileCheck.mimeType,
-    sizeBytes: params.file.size,
-    width,
-    height,
-    blob: params.file,
-    thumbnailBlob,
-    createdAt: now,
-  };
+  try {
+    const savedAsset = await upsertAsset(assetRow, sb);
 
-  await db.images.put(imageRecord);
-  await db.assets.put(localAsset);
-  return { asset: localAsset, imageRecord };
+    const imageRecord: ImageRecord = {
+      id: assetId,
+      bookmarkId: params.bookmarkId ?? null,
+      fileName: params.fileName,
+      mimeType: fileCheck.mimeType,
+      sizeBytes: params.file.size,
+      width,
+      height,
+      blob: params.file,
+      thumbnailBlob,
+      bucket: uploaded.bucket,
+      storagePath: uploaded.storagePath,
+      thumbnailBucket: uploaded.thumbnailBucket ?? undefined,
+      thumbnailPath: uploaded.thumbnailPath ?? undefined,
+      publicUrl: savedAsset.publicUrl,
+      thumbnailUrl: savedAsset.thumbnailUrl,
+      createdAt: now,
+    };
+
+    return { asset: savedAsset, imageRecord };
+  } catch (err) {
+    await removeStorageObjectSafe(uploaded.bucket, uploaded.storagePath, sb);
+    if (uploaded.thumbnailBucket && uploaded.thumbnailPath) {
+      await removeStorageObjectSafe(uploaded.thumbnailBucket, uploaded.thumbnailPath, sb);
+    }
+    throw err;
+  }
 }
 
 export async function deleteAssetCompletely(
   assetId: string,
   client?: SupabaseClient | null
 ): Promise<void> {
-  const sb = client ?? getSupabaseClient();
-  let asset = await db.assets.get(assetId);
+  const sb = requireSupabaseClient(client);
+  const asset = await getAssetById(assetId, sb);
 
-  if (!asset && sb && isOnline()) {
-    asset = (await getAssetById(assetId, sb)) ?? undefined;
-  }
-
-  if (sb && isOnline() && asset) {
+  if (asset) {
     if (asset.storagePath) {
       await removeStorageObjectSafe(asset.bucket, asset.storagePath, sb);
     }
     if (asset.thumbnailBucket && asset.thumbnailPath) {
       await removeStorageObjectSafe(asset.thumbnailBucket, asset.thumbnailPath, sb);
     }
-    await deleteAssetRecord(assetId, sb);
-  } else if (sb && isOnline()) {
-    await deleteAssetRecord(assetId, sb);
   }
 
-  await db.assets.delete(assetId);
-  await db.images.delete(assetId);
+  await deleteAssetRecord(assetId, sb);
 }
 
 export async function getAssetDownloadBlob(
   imageId: string,
   client?: SupabaseClient | null
 ): Promise<{ blob: Blob; fileName: string } | null> {
-  const localImg = await db.images.get(imageId);
-  if (localImg?.blob) {
-    return { blob: localImg.blob, fileName: localImg.fileName };
-  }
-
-  const sb = client ?? getSupabaseClient();
-  if (!sb || !isOnline()) return null;
-
-  let asset = await db.assets.get(imageId);
-  if (!asset) {
-    asset = (await getAssetById(imageId, sb)) ?? undefined;
-    if (asset) await db.assets.put(asset);
-  }
-
+  const sb = requireSupabaseClient(client);
+  const asset = await getAssetById(imageId, sb);
   if (!asset?.storagePath) return null;
 
   const blob = await downloadStorageBlob(asset.bucket, asset.storagePath, sb);
   if (!blob) return null;
 
-  // Cache locally for faster subsequent access
-  await db.images.put({
-    id: asset.id,
-    bookmarkId: asset.bookmarkId,
-    fileName: asset.originalFileName,
-    mimeType: asset.mimeType,
-    sizeBytes: asset.fileSize,
-    width: asset.width ?? 0,
-    height: asset.height ?? 0,
-    blob,
-    bucket: asset.bucket,
-    storagePath: asset.storagePath,
-    thumbnailBucket: asset.thumbnailBucket ?? undefined,
-    thumbnailPath: asset.thumbnailPath ?? undefined,
-    publicUrl: asset.publicUrl,
-    thumbnailUrl: asset.thumbnailUrl,
-    createdAt: asset.createdAt,
-  });
-
   return { blob, fileName: asset.originalFileName };
 }
-

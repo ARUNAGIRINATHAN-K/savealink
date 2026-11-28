@@ -1,17 +1,17 @@
 import { SupabaseClient } from '@supabase/supabase-js';
-import { db } from '../database/db';
+import { listBookmarks, upsertBookmarkWithTags } from '../repositories/bookmarkRepository';
 import {
   deleteCollectionRecord,
+  listCollections,
   upsertCollection,
   upsertCollectionsBatch,
 } from '../repositories/collectionRepository';
-import { upsertBookmarkWithTags } from '../repositories/bookmarkRepository';
+import { requireSupabaseClient } from '../repositories/repositoryUtils';
 import { Collection } from '../types';
-import { generateUuid, isUuid } from '../utils/format';
-import { getSupabaseClient } from '../utils/supabase';
+import { generateUuid } from '../utils/format';
 import { isSafeHttpUrl } from '../utils/url';
 import { sanitizeTextInput } from '../utils/validation';
-import { enqueueSyncMutation, isOnline, markSyncSuccess } from './syncService';
+import { markSyncSuccess } from './syncService';
 
 export async function createCollection(
   input: {
@@ -28,7 +28,8 @@ export async function createCollection(
     throw new Error('Collection name is required.');
   }
 
-  const existingCount = await db.collections.count();
+  const sb = requireSupabaseClient(client);
+  const existing = await listCollections(sb);
   const now = Date.now();
   const col: Collection = {
     id: generateUuid(),
@@ -38,48 +39,27 @@ export async function createCollection(
       input.coverImage && isSafeHttpUrl(input.coverImage) ? input.coverImage.trim() : '',
     coverImagePath: input.coverImagePath ?? '',
     color: input.color ?? '#4F46E5',
-    sortOrder: existingCount,
+    sortOrder: existing.length,
     isDefault: false,
     createdAt: now,
     updatedAt: now,
   };
 
-  await db.collections.add(col);
-
-  const sb = client ?? getSupabaseClient();
-  if (sb && isOnline()) {
-    try {
-      const saved = await upsertCollection(col, sb);
-      await db.collections.put(saved);
-      markSyncSuccess();
-      return saved;
-    } catch (err) {
-      await enqueueSyncMutation({
-        entityType: 'collection',
-        entityId: col.id,
-        operation: 'upsert',
-        payload: col,
-        lastError: err instanceof Error ? err.message : undefined,
-      });
-    }
-  } else if (sb) {
-    await enqueueSyncMutation({
-      entityType: 'collection',
-      entityId: col.id,
-      operation: 'upsert',
-      payload: col,
-    });
-  }
-
-  return col;
+  const saved = await upsertCollection(col, sb);
+  markSyncSuccess();
+  return saved;
 }
 
 export async function updateCollection(
   id: string,
-  patch: Partial<Pick<Collection, 'name' | 'description' | 'coverImage' | 'coverImagePath' | 'color' | 'sortOrder'>>,
+  patch: Partial<
+    Pick<Collection, 'name' | 'description' | 'coverImage' | 'coverImagePath' | 'color' | 'sortOrder'>
+  >,
   client?: SupabaseClient | null
 ): Promise<Collection> {
-  const existing = await db.collections.get(id);
+  const sb = requireSupabaseClient(client);
+  const all = await listCollections(sb);
+  const existing = all.find((c) => c.id === id);
   if (!existing) throw new Error('Collection not found.');
 
   const nextName =
@@ -105,41 +85,17 @@ export async function updateCollection(
     updatedAt: Date.now(),
   };
 
-  await db.collections.put(updated);
-
-  const sb = client ?? getSupabaseClient();
-  if (sb && isOnline() && isUuid(updated.id)) {
-    try {
-      const saved = await upsertCollection(updated, sb);
-      await db.collections.put(saved);
-      markSyncSuccess();
-      return saved;
-    } catch (err) {
-      await enqueueSyncMutation({
-        entityType: 'collection',
-        entityId: updated.id,
-        operation: 'upsert',
-        payload: updated,
-        lastError: err instanceof Error ? err.message : undefined,
-      });
-    }
-  } else if (sb && isUuid(updated.id)) {
-    await enqueueSyncMutation({
-      entityType: 'collection',
-      entityId: updated.id,
-      operation: 'upsert',
-      payload: updated,
-    });
-  }
-
-  return updated;
+  const saved = await upsertCollection(updated, sb);
+  markSyncSuccess();
+  return saved;
 }
 
 export async function reorderCollections(
   orderedIds: string[],
   client?: SupabaseClient | null
 ): Promise<Collection[]> {
-  const all = await db.collections.toArray();
+  const sb = requireSupabaseClient(client);
+  const all = await listCollections(sb);
   const byId = new Map(all.map((c) => [c.id, c]));
   const now = Date.now();
   const updatedList: Collection[] = [];
@@ -152,91 +108,54 @@ export async function reorderCollections(
     }
   });
 
-  // Append any remaining collections not in orderedIds
   let nextOrder = updatedList.length;
   for (const col of byId.values()) {
     updatedList.push({ ...col, sortOrder: nextOrder++, updatedAt: now });
   }
 
-  await db.collections.bulkPut(updatedList);
-
-  const sb = client ?? getSupabaseClient();
-  const cloudCols = updatedList.filter((c) => isUuid(c.id));
-  if (sb && isOnline() && cloudCols.length > 0) {
-    try {
-      await upsertCollectionsBatch(cloudCols, sb);
-      markSyncSuccess();
-    } catch {
-      for (const col of cloudCols) {
-        await enqueueSyncMutation({
-          entityType: 'collection',
-          entityId: col.id,
-          operation: 'upsert',
-          payload: col,
-        });
-      }
-    }
-  }
-
-  return updatedList;
+  const saved = await upsertCollectionsBatch(updatedList, sb);
+  markSyncSuccess();
+  return saved;
 }
 
 export async function deleteCollection(
   id: string,
-  strategy: 'move-to-unorganized' | 'trash-bookmarks',
+  strategyOrTarget: 'move-to-unorganized' | 'trash-bookmarks' | string | null = 'move-to-unorganized',
   client?: SupabaseClient | null
 ): Promise<void> {
-  const affected = await db.bookmarks.where('collectionId').equals(id).toArray();
-  const now = Date.now();
-  const updatedBookmarks = affected.map((bm) =>
-    strategy === 'trash-bookmarks'
-      ? { ...bm, collectionId: null, deletedAt: bm.deletedAt ?? now, updatedAt: now }
-      : { ...bm, collectionId: null, updatedAt: now }
-  );
+  const sb = requireSupabaseClient(client);
 
-  await db.transaction('rw', [db.collections, db.bookmarks], async () => {
-    if (updatedBookmarks.length > 0) {
-      await db.bookmarks.bulkPut(updatedBookmarks);
+  if (strategyOrTarget === 'trash-bookmarks') {
+    const allBookmarks = await listBookmarks(undefined, sb);
+    const affected = allBookmarks.filter((b) => b.collectionId === id);
+    const now = Date.now();
+    for (const bm of affected) {
+      await upsertBookmarkWithTags(
+        {
+          ...bm,
+          collectionId: null,
+          deletedAt: bm.deletedAt ?? now,
+          updatedAt: now,
+        },
+        sb
+      );
     }
-    await db.collections.delete(id);
-  });
-
-  const sb = client ?? getSupabaseClient();
-  if (sb && isOnline() && isUuid(id)) {
-    try {
-      for (const bm of updatedBookmarks) {
-        if (isUuid(bm.id)) {
-          await upsertBookmarkWithTags(bm, sb);
-        }
-      }
-      await deleteCollectionRecord(id, sb);
-      markSyncSuccess();
-    } catch (err) {
-      for (const bm of updatedBookmarks) {
-        if (isUuid(bm.id)) {
-          await enqueueSyncMutation({
-            entityType: 'bookmark',
-            entityId: bm.id,
-            operation: 'upsert',
-            payload: bm,
-          });
-        }
-      }
-      await enqueueSyncMutation({
-        entityType: 'collection',
-        entityId: id,
-        operation: 'delete',
-        payload: { id },
-        lastError: err instanceof Error ? err.message : undefined,
-      });
+  } else if (strategyOrTarget !== null && strategyOrTarget !== 'move-to-unorganized') {
+    const allBookmarks = await listBookmarks(undefined, sb);
+    const affected = allBookmarks.filter((b) => b.collectionId === id);
+    const now = Date.now();
+    for (const bm of affected) {
+      await upsertBookmarkWithTags(
+        {
+          ...bm,
+          collectionId: strategyOrTarget,
+          updatedAt: now,
+        },
+        sb
+      );
     }
-  } else if (sb && isUuid(id)) {
-    await enqueueSyncMutation({
-      entityType: 'collection',
-      entityId: id,
-      operation: 'delete',
-      payload: { id },
-    });
   }
-}
 
+  await deleteCollectionRecord(id, sb);
+  markSyncSuccess();
+}

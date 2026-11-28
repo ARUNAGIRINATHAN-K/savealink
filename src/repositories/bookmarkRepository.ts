@@ -97,6 +97,24 @@ export function mapBookmarkToRow(bm: Bookmark): Omit<BookmarkRow, 'bookmark_tags
 
 const BOOKMARK_SELECT = '*, bookmark_tags(tag_id, tags(id, name))';
 
+export async function getBookmarkById(
+  id: string,
+  client?: SupabaseClient | null
+): Promise<Bookmark | null> {
+  const sb = requireSupabaseClient(client);
+  const { data, error } = await sb
+    .from('bookmarks')
+    .select(BOOKMARK_SELECT)
+    .eq('id', id)
+    .maybeSingle();
+
+  if (error) {
+    throw formatSupabaseError(error, 'Failed to load bookmark from cloud.');
+  }
+
+  return data ? mapBookmarkRow(data as BookmarkRow) : null;
+}
+
 export async function listBookmarks(
   options?: { limit?: number; offset?: number },
   client?: SupabaseClient | null
