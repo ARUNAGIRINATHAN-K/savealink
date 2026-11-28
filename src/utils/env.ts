@@ -5,17 +5,12 @@ export interface SupabaseEnvConfig {
   missingVars: string[];
 }
 
-function readViteEnv(): Record<string, string | undefined> {
-  const meta = import.meta as unknown as { env?: Record<string, string | undefined> };
-  return meta?.env ?? {};
-}
-
 export function getSupabaseEnvConfig(): SupabaseEnvConfig {
-  const env = readViteEnv();
-  const url = (env.VITE_SUPABASE_URL ?? '').trim();
+  // Direct static property access is required so Vite injects VITE_* env vars at build time.
+  const url = (import.meta.env?.VITE_SUPABASE_URL ?? '').trim();
   const publishableKey = (
-    env.VITE_SUPABASE_PUBLISHABLE_KEY ??
-    env.VITE_SUPABASE_ANON_KEY ??
+    import.meta.env?.VITE_SUPABASE_PUBLISHABLE_KEY ??
+    import.meta.env?.VITE_SUPABASE_ANON_KEY ??
     ''
   ).trim();
 
@@ -36,4 +31,3 @@ export function getSupabaseEnvConfig(): SupabaseEnvConfig {
 export function isSupabaseConfigured(): boolean {
   return getSupabaseEnvConfig().isConfigured;
 }
-
