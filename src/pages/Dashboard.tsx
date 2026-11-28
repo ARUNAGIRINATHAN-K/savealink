@@ -8,7 +8,6 @@ import {
   Link2,
   Plus,
   Star,
-  X,
 } from 'lucide-react';
 import { useLibrary } from '../hooks/useLibrary';
 import { formatRelativeDate } from '../utils/format';
@@ -17,7 +16,7 @@ import { BookmarkImage } from '../components/common/BookmarkImage';
 import { useAppActions } from '../components/layout/AppShell';
 
 export function Dashboard() {
-  const { activeBookmarks, collections, settings, updateSettings } = useLibrary();
+  const { activeBookmarks, collections } = useLibrary();
   const { openSaveModal, openCollectionModal, openDetailModal } = useAppActions();
 
   const stats = useMemo(() => {
@@ -52,57 +51,24 @@ export function Dashboard() {
 
   return (
     <div className="space-y-9">
-      <section className="flex flex-col md:flex-row md:items-end justify-between gap-4">
-        <div>
-          <h1 className="font-display text-[26px] sm:text-[30px] font-bold text-slate-900 dark:text-white tracking-[-0.025em] leading-tight text-balance">
-            Save what matters.
-          </h1>
-          <p className="mt-1.5 text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
-            Everything you love online, organized privately in your personal library.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => openSaveModal({ mode: 'upload' })}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-medium rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-700 hover:bg-slate-50/70 dark:hover:bg-slate-800/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 whitespace-nowrap"
-          >
-            <ImageIcon className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-            Upload image
-          </button>
-          <button
-            type="button"
-            onClick={() => openSaveModal({ mode: 'link' })}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-[0.98] dark:bg-indigo-500 dark:hover:bg-indigo-400 text-white shadow-[0_1px_2px_rgba(79,70,229,0.25)] transition-all duration-150 whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" />
-            Save bookmark
-          </button>
-        </div>
+      <section className="flex flex-wrap items-center justify-end gap-2.5">
+        <button
+          type="button"
+          onClick={() => openSaveModal({ mode: 'upload' })}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-medium rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-700 hover:bg-slate-50/70 dark:hover:bg-slate-800/80 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 whitespace-nowrap"
+        >
+          <ImageIcon className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+          Upload image
+        </button>
+        <button
+          type="button"
+          onClick={() => openSaveModal({ mode: 'link' })}
+          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-medium rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-[0.98] dark:bg-indigo-500 dark:hover:bg-indigo-400 text-white shadow-[0_1px_2px_rgba(79,70,229,0.25)] transition-all duration-150 whitespace-nowrap"
+        >
+          <Plus className="w-4 h-4" />
+          Save bookmark
+        </button>
       </section>
-
-      {!settings.onboardingDismissed && (
-        <div className="flex items-start justify-between gap-4 px-5 py-4 rounded-2xl bg-white dark:bg-slate-900/90 border border-indigo-200/80 dark:border-indigo-900/60 shadow-[0_1px_2px_rgba(79,70,229,0.05)] text-sm">
-          <div className="space-y-1">
-            <p className="font-display text-sm font-semibold text-slate-900 dark:text-white">
-              Instant local workspace — no sign-in required
-            </p>
-            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              Press <kbd className="font-mono text-[11px] px-1.5 py-0.5 rounded-md bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300">⌘/Ctrl+N</kbd> to save a link or image, or{' '}
-              <kbd className="font-mono text-[11px] px-1.5 py-0.5 rounded-md bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300">⌘/Ctrl+K</kbd> to search anywhere. Export a JSON backup anytime in Settings.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => void updateSettings({ onboardingDismissed: true })}
-            aria-label="Dismiss workspace tip"
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
 
       <section
         aria-label="Library overview metrics"
