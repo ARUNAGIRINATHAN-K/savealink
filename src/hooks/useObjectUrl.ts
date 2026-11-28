@@ -5,33 +5,35 @@ export function useImageBlobUrl(
   imageId: string | null | undefined,
   preferThumbnail = true
 ): string | null {
-  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
 
   useEffect(() => {
     if (!imageId) {
-      setObjectUrl(null);
+      setResolvedUrl(null);
       return;
     }
 
-    let revoked = false;
-    let currentUrl: string | null = null;
+    let cancelled = false;
+    let objectUrlToRevoke: string | null = null;
 
-    getImageBlobUrl(imageId, preferThumbnail).then((url) => {
-      if (revoked) {
-        if (url) URL.revokeObjectURL(url);
+    getImageBlobUrl(imageId, preferThumbnail).then(({ url, isObjectUrl }) => {
+      if (cancelled) {
+        if (isObjectUrl && url) URL.revokeObjectURL(url);
         return;
       }
-      currentUrl = url;
-      setObjectUrl(url);
+      if (isObjectUrl && url) {
+        objectUrlToRevoke = url;
+      }
+      setResolvedUrl(url);
     });
 
     return () => {
-      revoked = true;
-      if (currentUrl) {
-        URL.revokeObjectURL(currentUrl);
+      cancelled = true;
+      if (objectUrlToRevoke) {
+        URL.revokeObjectURL(objectUrlToRevoke);
       }
     };
   }, [imageId, preferThumbnail]);
 
-  return objectUrl;
+  return resolvedUrl;
 }

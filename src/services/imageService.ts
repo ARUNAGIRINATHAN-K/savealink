@@ -1,140 +1,160 @@
+import { SupabaseClient } from '@supabase/supabase-js';
 import { db } from '../database/db';
-import { Bookmark, ImageRecord } from '../types';
-import { generateId } from '../utils/format';
-import { validateImageFile } from '../utils/validation';
+import { getAssetById, updateAssetBookmarkId } from '../repositories/assetRepository';
+import { AssetRecord, Bookmark, ImageRecord } from '../types';
+import { getSupabaseClient } from '../utils/supabase';
+import {
+  getAssetDownloadBlob,
+  uploadAssetToCloudAndCache,
+} from './assetService';
 import { createBookmark } from './bookmarkService';
+import { isOnline } from './syncService';
 
-async function readImageDimensions(
-  blob: Blob
-): Promise<{ width: number; height: number; thumbnailBlob?: Blob }> {
-  return new Promise((resolve) => {
-    const objectUrl = URL.createObjectURL(blob);
-    const img = new Image();
-    img.onload = () => {
-      const width = img.naturalWidth || 0;
-      const height = img.naturalHeight || 0;
-
-      // Generate a lightweight WebP/JPEG thumbnail for fast gallery rendering
-      try {
-        const maxDim = 640;
-        const scale = Math.min(1, maxDim / Math.max(width || 1, height || 1));
-        const targetW = Math.max(1, Math.round(width * scale));
-        const targetH = Math.max(1, Math.round(height * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = targetW;
-        canvas.height = targetH;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(img, 0, 0, targetW, targetH);
-          canvas.toBlob(
-            (thumb) => {
-              URL.revokeObjectURL(objectUrl);
-              resolve({ width, height, thumbnailBlob: thumb ?? undefined });
-            },
-            'image/jpeg',
-            0.82
-          );
-          return;
-        }
-      } catch {
-        // Fallback if canvas conversion is unsupported
-      }
-
-      URL.revokeObjectURL(objectUrl);
-      resolve({ width, height });
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(objectUrl);
-      resolve({ width: 0, height: 0 });
-    };
-    img.src = objectUrl;
-  });
-}
-
-export async function uploadImageToLibrary(params: {
-  file: File;
-  title?: string;
-  description?: string;
-  collectionId?: string | null;
-  tags?: string[];
-  notes?: string;
-  isFavorite?: boolean;
-}): Promise<{ bookmark: Bookmark; image: ImageRecord }> {
-  const validation = validateImageFile(params.file);
-  if (!validation.valid) {
-    throw new Error(validation.error ?? 'Invalid image file.');
-  }
-
-  const { width, height, thumbnailBlob } = await readImageDimensions(params.file);
-  const imageId = generateId('img');
-  const now = Date.now();
-
-  const imageRecord: ImageRecord = {
-    id: imageId,
-    bookmarkId: null,
-    fileName: params.file.name,
-    mimeType: params.file.type || 'image/jpeg',
-    sizeBytes: params.file.size,
-    width,
-    height,
-    blob: params.file,
-    thumbnailBlob,
-    createdAt: now,
-  };
-
-  try {
-    await db.images.add(imageRecord);
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'QuotaExceededError') {
-      throw new Error(
-        'Browser storage quota exceeded. Export a backup and remove unused images or empty Trash before uploading more.'
-      );
-    }
-    throw err;
-  }
+export async function uploadImageToLibrary(
+  params: {
+    file: File;
+    title?: string;
+    description?: string;
+    collectionId?: string | null;
+    tags?: string[];
+    notes?: string;
+    isFavorite?: boolean;
+  },
+  client?: SupabaseClient | null
+): Promise<{ bookmark: Bookmark; image: ImageRecord; asset: AssetRecord }> {
+  const { asset, imageRecord } = await uploadAssetToCloudAndCache(
+    {
+      file: params.file,
+      fileName: params.file.name,
+      bucket: 'library-images',
+      assetType: 'library-image',
+      collectionId: params.collectionId ?? null,
+    },
+    client
+  );
 
   const fallbackName = params.file.name.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' ');
-  const bookmark = await createBookmark({
-    url: `savealink-image://${imageId}`,
-    title: params.title?.trim() || fallbackName || 'Uploaded Image',
-    description: params.description ?? '',
-    thumbnailUrl: '',
-    category: 'image',
-    kind: 'image',
-    collectionId: params.collectionId ?? null,
-    tags: params.tags ?? [],
-    notes: params.notes ?? '',
-    isFavorite: params.isFavorite ?? false,
-    imageId,
-    sourceInfo: `Uploaded file (${params.file.name})`,
-  });
+  const bookmark = await createBookmark(
+    {
+      url: `savealink-image://${asset.id}`,
+      title: params.title?.trim() || fallbackName || 'Uploaded Image',
+      description: params.description ?? '',
+      thumbnailUrl: asset.thumbnailUrl || asset.publicUrl || '',
+      category: 'image',
+      kind: 'image',
+      collectionId: params.collectionId ?? null,
+      tags: params.tags ?? [],
+      notes: params.notes ?? '',
+      isFavorite: params.isFavorite ?? false,
+      imageId: asset.id,
+      sourceInfo: `Uploaded file (${params.file.name})`,
+    },
+    client
+  );
 
-  await db.images.update(imageId, { bookmarkId: bookmark.id });
-  return { bookmark, image: { ...imageRecord, bookmarkId: bookmark.id } };
+  await db.images.update(asset.id, { bookmarkId: bookmark.id });
+  await db.assets.update(asset.id, { bookmarkId: bookmark.id, updatedAt: Date.now() });
+
+  const sb = client ?? getSupabaseClient();
+  if (sb && isOnline() && asset.storagePath) {
+    try {
+      await updateAssetBookmarkId(asset.id, bookmark.id, sb);
+    } catch {
+      // Non-fatal: bookmark already references image_id
+    }
+  }
+
+  return {
+    bookmark,
+    image: { ...imageRecord, bookmarkId: bookmark.id },
+    asset: { ...asset, bookmarkId: bookmark.id },
+  };
+}
+
+export async function uploadCollectionCoverImage(
+  file: File,
+  collectionId?: string | null,
+  client?: SupabaseClient | null
+): Promise<AssetRecord> {
+  const { asset } = await uploadAssetToCloudAndCache(
+    {
+      file,
+      fileName: file.name,
+      bucket: 'collection-covers',
+      assetType: 'collection-cover',
+      collectionId: collectionId ?? null,
+    },
+    client
+  );
+  return asset;
 }
 
 export async function getImageBlobUrl(
   imageId: string,
-  preferThumbnail = true
-): Promise<string | null> {
+  preferThumbnail = true,
+  client?: SupabaseClient | null
+): Promise<{ url: string | null; isObjectUrl: boolean }> {
   const record = await db.images.get(imageId);
-  if (!record) return null;
-  const blob = preferThumbnail && record.thumbnailBlob ? record.thumbnailBlob : record.blob;
-  if (!blob) return null;
-  return URL.createObjectURL(blob);
+  if (record) {
+    const blob = preferThumbnail && record.thumbnailBlob ? record.thumbnailBlob : record.blob;
+    if (blob && typeof URL !== 'undefined' && URL.createObjectURL) {
+      return { url: URL.createObjectURL(blob), isObjectUrl: true };
+    }
+    const cachedRemote = preferThumbnail
+      ? record.thumbnailUrl || record.publicUrl
+      : record.publicUrl || record.thumbnailUrl;
+    if (cachedRemote) {
+      return { url: cachedRemote, isObjectUrl: false };
+    }
+  }
+
+  const cachedAsset = await db.assets.get(imageId);
+  if (cachedAsset) {
+    const remote = preferThumbnail
+      ? cachedAsset.thumbnailUrl || cachedAsset.publicUrl
+      : cachedAsset.publicUrl || cachedAsset.thumbnailUrl;
+    if (remote) {
+      return { url: remote, isObjectUrl: false };
+    }
+  }
+
+  const sb = client ?? getSupabaseClient();
+  if (sb && isOnline()) {
+    try {
+      const asset = await getAssetById(imageId, sb);
+      if (asset) {
+        await db.assets.put(asset);
+        const remote = preferThumbnail
+          ? asset.thumbnailUrl || asset.publicUrl
+          : asset.publicUrl || asset.thumbnailUrl;
+        if (remote) {
+          return { url: remote, isObjectUrl: false };
+        }
+      }
+    } catch {
+      // Fallback gracefully
+    }
+  }
+
+  return { url: null, isObjectUrl: false };
 }
 
 export async function getImageRecord(imageId: string): Promise<ImageRecord | undefined> {
   return db.images.get(imageId);
 }
 
-export async function downloadUploadedImage(imageId: string, fallbackName = 'image'): Promise<boolean> {
-  const record = await db.images.get(imageId);
-  if (!record?.blob) return false;
-  const objectUrl = URL.createObjectURL(record.blob);
+export async function downloadUploadedImage(
+  imageId: string,
+  fallbackName = 'image',
+  client?: SupabaseClient | null
+): Promise<boolean> {
+  const downloaded = await getAssetDownloadBlob(imageId, client);
+  if (!downloaded) return false;
+
+  const objectUrl = URL.createObjectURL(downloaded.blob);
   const link = document.createElement('a');
   link.href = objectUrl;
-  link.download = record.fileName || fallbackName;
+  link.download = downloaded.fileName || fallbackName;
   document.body.appendChild(link);
   link.click();
   link.remove();

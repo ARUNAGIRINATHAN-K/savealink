@@ -2,8 +2,17 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { db } from '../database/db';
 import { DEFAULT_SETTINGS, initializeDatabase } from '../database/migrations';
 import * as bookmarkService from '../services/bookmarkService';
+import * as collectionService from '../services/collectionService';
 import * as imageService from '../services/imageService';
-import { AppSettings, Bookmark, Collection, TagRecord } from '../types';
+import {
+  enqueueSyncMutation,
+  isOnline,
+  pullCloudToCache,
+  syncWorkspaceSettingsToCloud,
+} from '../services/syncService';
+import { AppSettings, Bookmark, Collection, SyncStatusSnapshot, TagRecord } from '../types';
+import { getSupabaseClient } from '../utils/supabase';
+import { useSyncStatus } from './useSyncStatus';
 
 interface LibraryContextValue {
   bookmarks: Bookmark[];
@@ -12,9 +21,11 @@ interface LibraryContextValue {
   collections: Collection[];
   tags: TagRecord[];
   settings: AppSettings;
+  syncStatus: SyncStatusSnapshot;
   loading: boolean;
   error: string | null;
   refresh: () => Promise<void>;
+  syncNow: () => Promise<boolean>;
   createBookmark: typeof bookmarkService.createBookmark;
   updateBookmark: typeof bookmarkService.updateBookmark;
   toggleFavorite: typeof bookmarkService.toggleFavorite;
@@ -23,9 +34,10 @@ interface LibraryContextValue {
   restoreBookmark: typeof bookmarkService.restoreBookmark;
   permanentlyDeleteBookmark: typeof bookmarkService.permanentlyDeleteBookmark;
   emptyTrash: typeof bookmarkService.emptyTrash;
-  createCollection: typeof bookmarkService.createCollection;
-  updateCollection: typeof bookmarkService.updateCollection;
-  deleteCollection: typeof bookmarkService.deleteCollection;
+  createCollection: typeof collectionService.createCollection;
+  updateCollection: typeof collectionService.updateCollection;
+  reorderCollections: typeof collectionService.reorderCollections;
+  deleteCollection: typeof collectionService.deleteCollection;
   uploadImage: typeof imageService.uploadImageToLibrary;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   recordRecentSearch: (query: string) => Promise<void>;
@@ -46,10 +58,17 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     try {
       const [allBookmarks, allCollections, allTags, savedSettings] = await Promise.all([
         db.bookmarks.toArray(),
-        db.collections.orderBy('name').toArray(),
+        db.collections.toArray(),
         db.tags.orderBy('name').toArray(),
         db.settings.get('app-settings'),
       ]);
+
+      allCollections.sort((a, b) => {
+        const orderDiff = (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
+        if (orderDiff !== 0) return orderDiff;
+        return a.name.localeCompare(b.name);
+      });
+
       setBookmarks(allBookmarks);
       setCollections(allCollections);
       setTags(allTags);
@@ -59,22 +78,27 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
       }
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to access local browser database.');
+      setError(err instanceof Error ? err.message : 'Failed to access library database.');
     }
   }, []);
+
+  const { status: syncStatus, syncNow } = useSyncStatus(loadAll);
 
   useEffect(() => {
     let active = true;
     (async () => {
       try {
         await initializeDatabase();
+        if (getSupabaseClient() && isOnline()) {
+          await pullCloudToCache();
+        }
         if (active) {
           await loadAll();
         }
       } catch (err) {
         if (active) {
           setError(
-            err instanceof Error ? err.message : 'Unable to initialize local storage database.'
+            err instanceof Error ? err.message : 'Unable to initialize library database.'
           );
         }
       } finally {
@@ -155,8 +179,8 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
   }, [loadAll]);
 
   const createCollection = useCallback(
-    async (input: Parameters<typeof bookmarkService.createCollection>[0]) => {
-      const created = await bookmarkService.createCollection(input);
+    async (input: Parameters<typeof collectionService.createCollection>[0]) => {
+      const created = await collectionService.createCollection(input);
       await loadAll();
       return created;
     },
@@ -164,8 +188,17 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
   );
 
   const updateCollection = useCallback(
-    async (id: string, patch: Parameters<typeof bookmarkService.updateCollection>[1]) => {
-      const updated = await bookmarkService.updateCollection(id, patch);
+    async (id: string, patch: Parameters<typeof collectionService.updateCollection>[1]) => {
+      const updated = await collectionService.updateCollection(id, patch);
+      await loadAll();
+      return updated;
+    },
+    [loadAll]
+  );
+
+  const reorderCollections = useCallback(
+    async (orderedIds: string[]) => {
+      const updated = await collectionService.reorderCollections(orderedIds);
       await loadAll();
       return updated;
     },
@@ -174,7 +207,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
 
   const deleteCollection = useCallback(
     async (id: string, strategy: 'move-to-unorganized' | 'trash-bookmarks') => {
-      await bookmarkService.deleteCollection(id, strategy);
+      await collectionService.deleteCollection(id, strategy);
       await loadAll();
     },
     [loadAll]
@@ -199,6 +232,27 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
     settingsRef.current = nextSettings;
     setSettings(nextSettings);
     await db.settings.put(nextSettings);
+
+    const sb = getSupabaseClient();
+    if (sb && isOnline()) {
+      try {
+        await syncWorkspaceSettingsToCloud(nextSettings, sb);
+      } catch {
+        await enqueueSyncMutation({
+          entityType: 'settings',
+          entityId: 'app-settings',
+          operation: 'upsert',
+          payload: nextSettings,
+        });
+      }
+    } else if (sb) {
+      await enqueueSyncMutation({
+        entityType: 'settings',
+        entityId: 'app-settings',
+        operation: 'upsert',
+        payload: nextSettings,
+      });
+    }
   }, []);
 
   const recordRecentSearch = useCallback(
@@ -226,9 +280,11 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         collections,
         tags,
         settings,
+        syncStatus,
         loading,
         error,
         refresh: loadAll,
+        syncNow,
         createBookmark,
         updateBookmark,
         toggleFavorite,
@@ -239,6 +295,7 @@ export function LibraryProvider({ children }: { children: React.ReactNode }) {
         emptyTrash,
         createCollection,
         updateCollection,
+        reorderCollections,
         deleteCollection,
         uploadImage,
         updateSettings,

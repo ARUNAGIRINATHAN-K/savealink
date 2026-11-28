@@ -1,5 +1,15 @@
 import React from 'react';
-import { Menu, Plus, Search, X } from 'lucide-react';
+import {
+  AlertCircle,
+  Cloud,
+  CloudOff,
+  Menu,
+  Plus,
+  RefreshCw,
+  Search,
+  X,
+} from 'lucide-react';
+import { useLibrary } from '../../hooks/useLibrary';
 
 interface TopBarProps {
   searchQuery: string;
@@ -16,6 +26,80 @@ export function TopBar({
   onOpenSaveModal,
   onOpenMobileNav,
 }: TopBarProps) {
+  const { syncStatus, syncNow } = useLibrary();
+
+  const renderSyncPill = () => {
+    switch (syncStatus.state) {
+      case 'syncing':
+        return (
+          <span
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-200/80"
+            title="Syncing with Supabase cloud"
+          >
+            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            Syncing
+          </span>
+        );
+      case 'pending':
+        return (
+          <button
+            type="button"
+            onClick={() => void syncNow()}
+            title="Pending local changes — click to sync now"
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Pending ({syncStatus.pendingCount})
+          </button>
+        );
+      case 'failed':
+        return (
+          <button
+            type="button"
+            onClick={() => void syncNow()}
+            title={syncStatus.lastError ?? 'Cloud sync failed — click to retry'}
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 transition-colors"
+          >
+            <AlertCircle className="w-3.5 h-3.5" />
+            Sync error
+          </button>
+        );
+      case 'offline':
+        return (
+          <span
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-200"
+            title="Offline — changes are cached locally and will sync when back online"
+          >
+            <CloudOff className="w-3.5 h-3.5" />
+            Offline
+          </span>
+        );
+      case 'unconfigured':
+        return (
+          <span
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-600 border border-slate-200"
+            title="Supabase environment variables not configured — using local IndexedDB"
+          >
+            <CloudOff className="w-3.5 h-3.5" />
+            Local only
+          </span>
+        );
+      case 'synced':
+      default:
+        return (
+          <button
+            type="button"
+            onClick={() => void syncNow()}
+            title="Synced with Supabase cloud — click to refresh"
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/80 hover:bg-emerald-100/70 transition-colors"
+          >
+            <Cloud className="w-3.5 h-3.5" />
+            Synced
+          </button>
+        );
+    }
+  };
+
   return (
     <header className="sticky top-0 z-30 h-15 bg-[#FAFAFA]/85 dark:bg-slate-950/85 backdrop-blur-md border-b border-slate-200/75 dark:border-slate-800 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3 sm:gap-6">
       <div className="flex items-center gap-2.5 sm:gap-3 flex-1 min-w-0">
@@ -65,7 +149,9 @@ export function TopBar({
         </div>
       </div>
 
-      <div className="flex items-center gap-2 shrink-0">
+      <div className="flex items-center gap-2.5 shrink-0">
+        {renderSyncPill()}
+
         <button
           type="button"
           onClick={onOpenSaveModal}

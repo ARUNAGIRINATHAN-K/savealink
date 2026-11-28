@@ -52,7 +52,9 @@ export interface Collection {
   name: string;
   description: string;
   coverImage: string;
+  coverImagePath?: string;
   color: string;
+  sortOrder?: number;
   isDefault?: boolean;
   createdAt: number;
   updatedAt: number;
@@ -61,13 +63,37 @@ export interface Collection {
 export interface TagRecord {
   id: string;
   name: string;
+  color?: string | null;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface BookmarkTag {
   id: string;
   bookmarkId: string;
   tagId: string;
+}
+
+export type AssetType = 'bookmark-image' | 'library-image' | 'collection-cover' | 'thumbnail';
+
+export interface AssetRecord {
+  id: string;
+  bookmarkId: string | null;
+  collectionId: string | null;
+  bucket: string;
+  storagePath: string;
+  thumbnailBucket?: string | null;
+  thumbnailPath?: string | null;
+  originalFileName: string;
+  mimeType: string;
+  fileSize: number;
+  width: number | null;
+  height: number | null;
+  assetType: AssetType;
+  publicUrl?: string;
+  thumbnailUrl?: string;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface ImageRecord {
@@ -81,6 +107,12 @@ export interface ImageRecord {
   blob?: Blob;
   thumbnailBlob?: Blob;
   sourceUrl?: string;
+  bucket?: string;
+  storagePath?: string;
+  thumbnailBucket?: string;
+  thumbnailPath?: string;
+  publicUrl?: string;
+  thumbnailUrl?: string;
   createdAt: number;
 }
 
@@ -152,4 +184,53 @@ export interface StorageStats {
 export interface DuplicateMatch {
   existing: Bookmark;
   matchType: 'exact-url' | 'normalized-url';
+}
+
+export type SyncState =
+  | 'synced'
+  | 'pending'
+  | 'syncing'
+  | 'failed'
+  | 'offline'
+  | 'unconfigured';
+
+export type SyncEntityType = 'bookmark' | 'collection' | 'tag' | 'settings';
+export type SyncOperation = 'upsert' | 'delete';
+
+export interface SyncQueueItem {
+  id: string;
+  entityType: SyncEntityType;
+  entityId: string;
+  operation: SyncOperation;
+  payload: unknown;
+  status: 'pending' | 'failed';
+  retryCount: number;
+  lastError?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SyncStatusSnapshot {
+  state: SyncState;
+  pendingCount: number;
+  failedCount: number;
+  lastSyncedAt: number | null;
+  lastError: string | null;
+}
+
+export interface MigrationItemError {
+  entityType: 'collection' | 'asset' | 'bookmark' | 'tag';
+  localId: string;
+  label: string;
+  message: string;
+}
+
+export interface MigrationReport {
+  totalRecords: number;
+  successfulRecords: number;
+  failedRecords: number;
+  uploadedImages: number;
+  skippedDuplicates: number;
+  errors: MigrationItemError[];
+  completedAt: number;
 }

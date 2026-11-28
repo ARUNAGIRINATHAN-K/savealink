@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { Loader2, Upload, X } from 'lucide-react';
 import { useLibrary } from '../../hooks/useLibrary';
 import { useToast } from '../../hooks/useToast';
+import { uploadCollectionCoverImage } from '../../services/imageService';
 import { Collection } from '../../types';
 import { isSafeHttpUrl } from '../../utils/url';
 
@@ -41,7 +42,9 @@ export function CollectionModal({
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [coverImage, setCoverImage] = useState('');
+  const [coverImagePath, setCoverImagePath] = useState('');
   const [color, setColor] = useState('#4F46E5');
+  const [uploadingCover, setUploadingCover] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -50,13 +53,16 @@ export function CollectionModal({
       setName(editingCollection.name);
       setDescription(editingCollection.description);
       setCoverImage(editingCollection.coverImage);
+      setCoverImagePath(editingCollection.coverImagePath ?? '');
       setColor(editingCollection.color || '#4F46E5');
     } else {
       setName('');
       setDescription('');
       setCoverImage('');
+      setCoverImagePath('');
       setColor('#4F46E5');
     }
+    setUploadingCover(false);
     setError(null);
   }, [open, editingCollection]);
 
@@ -91,6 +97,7 @@ export function CollectionModal({
           name: name.trim(),
           description,
           coverImage: coverImage.trim(),
+          coverImagePath,
           color,
         });
         showToast(`Collection "${name.trim()}" updated.`, 'success');
@@ -99,6 +106,7 @@ export function CollectionModal({
           name: name.trim(),
           description,
           coverImage: coverImage.trim(),
+          coverImagePath,
           color,
         });
         showToast(`Collection "${name.trim()}" created.`, 'success');
@@ -106,6 +114,24 @@ export function CollectionModal({
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save collection.');
+    }
+  };
+
+  const handleCoverUpload = async (file: File | null) => {
+    if (!file) return;
+    setError(null);
+    setUploadingCover(true);
+    try {
+      const asset = await uploadCollectionCoverImage(file, editingCollection?.id ?? null);
+      if (asset.publicUrl) {
+        setCoverImage(asset.publicUrl);
+      }
+      setCoverImagePath(asset.storagePath);
+      showToast('Cover image uploaded.', 'success');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Cover upload failed.');
+    } finally {
+      setUploadingCover(false);
     }
   };
 
@@ -204,14 +230,37 @@ export function CollectionModal({
             >
               Cover image URL (optional)
             </label>
-            <input
-              id="collection-cover-input"
-              type="text"
-              value={coverImage}
-              onChange={(e) => setCoverImage(e.target.value)}
-              placeholder="https://example.com/cover.jpg"
-              className="w-full px-3 py-2 text-sm rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            />
+            <div className="flex gap-2">
+              <input
+                id="collection-cover-input"
+                type="text"
+                value={coverImage}
+                onChange={(e) => {
+                  setCoverImage(e.target.value);
+                  setCoverImagePath('');
+                }}
+                placeholder="https://example.com/cover.jpg"
+                className="flex-1 px-3 py-2 text-sm rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              <label className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer shrink-0">
+                {uploadingCover ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Upload className="w-3.5 h-3.5" />
+                )}
+                <span>{uploadingCover ? 'Uploading...' : 'Upload'}</span>
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/gif"
+                  className="sr-only"
+                  disabled={uploadingCover}
+                  onChange={(e) => {
+                    void handleCoverUpload(e.target.files?.[0] ?? null);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            </div>
             <div className="mt-2 flex flex-wrap gap-1.5">
               {STARTER_COVERS.map((preset) => (
                 <button
